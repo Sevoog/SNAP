@@ -19,13 +19,27 @@ struct ARPTableView: View {
     @State private var sweepProgress: Double = 0
     @State private var error = ""
     @State private var filter = ""
+    /// macOS withheld the table and the launchd fallback didn't get it either.
+    @State private var withheld = false
+    @State private var sweepTask: Task<Void, Never>?
 
     var body: some View {
         VStack(spacing: 0) {
             toolbar
             if !error.isEmpty { errorBar }
             Divider()
+            if withheld {
+                WithheldNotice(text: WithheldLists.arpMessage)
+                Divider()
+            }
             content
+            if entries.count > Self.hostnameLimit {
+                Divider()
+                Text(Self.hostnameLimitNote)
+                    .font(.system(size: 11)).foregroundStyle(NS.text3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16).padding(.vertical, 6)
+            }
         }
         .tabNavigationTitle(.arpTable)
         .onAppear { reload() }
@@ -64,9 +78,14 @@ struct ARPTableView: View {
                               json: { exportJSON() })
             }
 
-            Button(isSweeping ? "Sweeping…" : "Sweep /24") { sweep() }
-                .buttonStyle(.bordered)
-                .disabled(isSweeping || isLoading)
+            if isSweeping {
+                Button("Stop") { sweepTask?.cancel() }
+                    .buttonStyle(.bordered)
+            } else {
+                Button("Sweep /24") { sweep() }
+                    .buttonStyle(.bordered)
+                    .disabled(isLoading)
+            }
 
             Button(isLoading ? "Loading…" : "Refresh") { reload() }
                 .buttonStyle(.borderedProminent)
@@ -101,7 +120,11 @@ struct ARPTableView: View {
 
     private var content: some View {
         Group {
-            if entries.isEmpty && !isLoading {
+            if entries.isEmpty && !isLoading && withheld {
+                // The notice above explains why; sweeping won't help.
+                EmptyStateView(title: "No ARP Table",
+                               systemImage: "antenna.radiowaves.left.and.right")
+            } else if entries.isEmpty && !isLoading {
                 EmptyStateView(title: "ARP Cache Empty",
                                systemImage: "antenna.radiowaves.left.and.right",
                                description: "Try Sweep /24 to ping every host on the local subnet and populate the cache.")
@@ -160,12 +183,12 @@ struct ARPTableView: View {
             let gw  = await Self.defaultGateway()
             var parsed = Self.parseARP(raw, gateway: gw)
             // Nothing at all, with a router known: macOS withheld the table
-            let withheld = gw != nil && WithheldLists.arpIsEmpty(raw)
-            // Best-effort reverse DNS for the first 64 entries (cheap fan-out)
+            let isWithheld = gw != nil && WithheldLists.arpIsEmpty(raw)
+            // Best-effort reverse DNS for the first `hostnameLimit` entries
             parsed = await Self.attachHostnames(parsed)
             await MainActor.run {
                 entries = parsed
-                if withheld { error = WithheldLists.arpMessage }
+                withheld = isWithheld
                 isLoading = false
             }
         }
@@ -175,22 +198,22 @@ struct ARPTableView: View {
         isSweeping = true
         sweepProgress = 0
         error = ""
-        Task {
-            // Determine local /24 from primary IPv4
-            guard let net = Self.primaryIPv4Network() else {
+        sweepTask = Task {
+            // The /24 around this Mac's address on the default-route interface
+            guard let prefix = ScanRange.localNetwork().flatMap({ Self.sweepPrefix(slash24: $0.slash24) }) else {
                 await MainActor.run {
-                    error = "Could not determine local /24"
+                    error = "SNAP couldn't find this Mac's local network to sweep."
                     isSweeping = false
                 }
                 return
             }
-            let prefix = net.prefix
             let total = 254.0
             // Chunked sweep — keep concurrent pings bounded so we don't spawn
             // 254 processes at once.
             let chunkSize = 32
             var completed = 0.0
             for batchStart in stride(from: 1, through: 254, by: chunkSize) {
+                if Task.isCancelled { break }
                 let batchEnd = min(batchStart + chunkSize - 1, 254)
                 await withTaskGroup(of: Void.self) { group in
                     for i in batchStart...batchEnd {
@@ -206,6 +229,7 @@ struct ARPTableView: View {
             await MainActor.run {
                 isSweeping = false
                 sweepProgress = 1.0
+                sweepTask = nil
             }
             reload()
         }
@@ -221,8 +245,10 @@ struct ARPTableView: View {
             guard let ip = capture(line, between: "(", and: ")"),
                   let macRange = line.range(of: " at "),
                   let onRange  = line.range(of: " on ") else { continue }
-            let mac = String(line[macRange.upperBound..<onRange.lowerBound])
-            if mac.contains("incomplete") { continue }
+            let raw = String(line[macRange.upperBound..<onRange.lowerBound])
+            if raw.contains("incomplete") { continue }
+            // arp drops leading zeros (0:1e:c2:...); show and look up the padded form.
+            let mac = OUIDatabase.paddedMAC(raw) ?? raw
             let rest = line[onRange.upperBound...]
             let iface = rest.split(separator: " ").first.map(String.init) ?? "?"
             let vendor = OUIDatabase.lookup(mac)
@@ -249,10 +275,14 @@ struct ARPTableView: View {
         RouteInfo.defaultGateway()
     }
 
+    /// Reverse DNS runs for this many entries at most, to keep reloads quick.
+    static let hostnameLimit = 64
+    static let hostnameLimitNote = "Hostnames are looked up for the first \(hostnameLimit) hosts only."
+
     private static func attachHostnames(_ in_: [ARPEntry]) async -> [ARPEntry] {
         // Reverse DNS for the first N (limit to keep things snappy)
         var entries = in_
-        let limit = min(entries.count, 64)
+        let limit = min(entries.count, hostnameLimit)
         await withTaskGroup(of: (Int, String?).self) { group in
             for i in 0..<limit {
                 let ip = entries[i].ip
@@ -290,27 +320,11 @@ struct ARPTableView: View {
         }
     }
 
-    private static func primaryIPv4Network() -> (prefix: String, iface: String)? {
-        var ifaddr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifaddr) == 0 else { return nil }
-        defer { freeifaddrs(ifaddr) }
-        var cur = ifaddr
-        while let c = cur {
-            defer { cur = c.pointee.ifa_next }
-            let name = String(cString: c.pointee.ifa_name)
-            if !(name.hasPrefix("en")) { continue }
-            // ifa_addr can be NULL for some pseudo-interfaces
-            guard let sa = c.pointee.ifa_addr, Int32(sa.pointee.sa_family) == AF_INET else { continue }
-            var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-            var sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
-            inet_ntop(AF_INET, &sin.sin_addr, &buf, socklen_t(INET_ADDRSTRLEN))
-            let ip = String(cString: buf)
-            if ip == "127.0.0.1" || ip == "0.0.0.0" { continue }
-            let octets = ip.split(separator: ".")
-            guard octets.count == 4 else { continue }
-            return ("\(octets[0]).\(octets[1]).\(octets[2])", name)
-        }
-        return nil
+    /// "192.0.2" from "192.0.2.0/24", the part `sweep()` adds .1 to .254 to.
+    static func sweepPrefix(slash24: String) -> String? {
+        let octets = slash24.split(separator: "/").first?.split(separator: ".") ?? []
+        guard octets.count == 4, octets.allSatisfy({ UInt8($0) != nil }) else { return nil }
+        return octets[0..<3].joined(separator: ".")
     }
 
     // MARK: Export
@@ -331,10 +345,13 @@ struct ARPTableView: View {
         return out
     }
 
-    private func exportCSV() -> String {
+    private func exportCSV() -> String { Self.csv(entries) }
+
+    static func csv(_ entries: [ARPEntry]) -> String {
         var out = "ip,mac,iface,vendor,hostname,is_gateway\n"
         for e in entries {
-            out += "\(e.ip),\(e.mac),\(e.iface),\(e.vendor ?? ""),\(e.hostname ?? ""),\(e.isGateway)\n"
+            let cells = [e.ip, e.mac, e.iface, e.vendor ?? "", e.hostname ?? "", String(e.isGateway)]
+            out += cells.map { csvEscape($0) }.joined(separator: ",") + "\n"
         }
         return out
     }

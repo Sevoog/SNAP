@@ -17,6 +17,10 @@ struct DNSPropagationView: View {
     @State private var rows: [PropagationRow] = []
     @State private var isRunning = false
     @State private var error = ""
+    /// The host and type of the check on screen. The fields can change
+    /// after a run, and the Consensus panel and exports describe the run.
+    @State private var ranHost = ""
+    @State private var ranType: DNSWireType = .a
 
     var body: some View {
         VStack(spacing: 0) {
@@ -211,6 +215,8 @@ struct DNSPropagationView: View {
 
         let target = host.trimmingCharacters(in: .whitespacesAndNewlines)
         let qtype = recordType
+        ranHost = target
+        ranType = qtype
 
         Task.detached {
             await withTaskGroup(of: (String, PropagationRow).self) { group in
@@ -274,7 +280,7 @@ struct DNSPropagationView: View {
 
     private func groupLines(_ answer: PropagationAnswer) -> [String] {
         switch answer {
-        case .records(let values) where values.isEmpty: return ["No \(recordType.label) record"]
+        case .records(let values) where values.isEmpty: return ["No \(ranType.label) record"]
         case .records(let values):                      return values
         case .nxdomain:                                 return ["Name doesn't exist"]
         }
@@ -283,7 +289,7 @@ struct DNSPropagationView: View {
     // MARK: Export
 
     private func exportText() -> String {
-        var out = "DNS Propagation — \(host) \(recordType.label)\n"
+        var out = "DNS Propagation: \(ranHost) \(ranType.label)\n"
         out += String(repeating: "—", count: 60) + "\n"
         for r in rows {
             let val = r.values.joined(separator: ", ")
@@ -304,9 +310,15 @@ struct DNSPropagationView: View {
             let lat = r.elapsedMs.map { "\(Int($0))" } ?? ""
             let status = r.error ?? "ok"
             let answer = r.values.joined(separator: "|")
-            out += "\(r.resolver.ip),\(r.resolver.name),\(r.resolver.region),\(lat),\(status),\(answer)\n"
+            out += Self.csvRow([r.resolver.ip, r.resolver.name, r.resolver.region, lat, status, answer]) + "\n"
         }
         return out
+    }
+
+    /// One CSV line. TXT and MX answers can hold commas and quotes, so
+    /// every cell is quoted when it needs to be.
+    nonisolated static func csvRow(_ cells: [String]) -> String {
+        cells.map(csvEscape).joined(separator: ",")
     }
 
     private func exportJSON() -> String {
@@ -322,8 +334,8 @@ struct DNSPropagationView: View {
         }
         let payload: [String: Any] = [
             "tool": "DNS Propagation",
-            "host": host,
-            "type": recordType.label,
+            "host": ranHost,
+            "type": ranType.label,
             "exported_at": ISO8601DateFormatter().string(from: Date()),
             "results": arr
         ]

@@ -96,8 +96,8 @@ struct SubnetCalculatorView: View {
                             resultCard("Wildcard Mask", s.wildcardMask, color: .purple)
                             resultCard("First Host", s.firstHost, color: .teal)
                             resultCard("Last Host", s.lastHost, color: .teal)
-                            resultCard("Total Hosts", "\(s.totalHosts)", color: .indigo)
-                            resultCard("Usable Hosts", "\(s.usableHosts)", color: .green)
+                            resultCard("Total Hosts", s.totalHosts.formatted(), color: .indigo)
+                            resultCard("Usable Hosts", s.usableHosts.formatted(), color: .green)
                         }
                         .padding(8)
                     }
@@ -159,13 +159,14 @@ struct SubnetCalculatorView: View {
                     RoundedRectangle(cornerRadius: 4)
                         .fill(Color.blue.opacity(0.5))
                         .frame(width: networkWidth, height: 24)
-                    Text("/\(s.cidr) = \(s.usableHosts) hosts")
-                        .font(.caption.bold())
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 6)
                 }
             }
             .frame(height: 24)
+            // Below the bar in the theme's text color: white text on the bar
+            // sat mostly on its light gray part and was hard to read
+            Text("/\(s.cidr) = \(s.usableHosts.formatted()) usable host\(s.usableHosts == 1 ? "" : "s")")
+                .font(.caption.bold())
+                .foregroundStyle(NS.text1)
         }
     }
 }

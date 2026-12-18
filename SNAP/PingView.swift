@@ -34,7 +34,8 @@ struct PingView: View {
     @State private var packetSize = "56"
     @State private var port = "443"
     @State private var tcpTask: Task<Void, Never>?
-    @State private var results: [PingResult] = []
+    // Rows (capped) plus running totals, and the run's own host and port
+    @State private var log = PingLog(header: "")
     @State private var isRunning = false
     @State private var process: Process?
     // Identifies the current run. terminate() is asynchronous and
@@ -45,16 +46,11 @@ struct PingView: View {
     @State private var runID = UUID()
     @State private var rawOutput = ""
     @State private var stats = ""
+    // A bad setting caught before the run, or the system ping's own error
+    @State private var errorMessage: String?
 
+    private var results: [PingResult] { log.rows }
     private var successResults: [PingResult] { results.filter { $0.ms != nil } }
-    private var avgMs: Double { successResults.isEmpty ? 0 : successResults.reduce(0) { $0 + $1.ms! } / Double(successResults.count) }
-    private var minMs: Double { successResults.compactMap { $0.ms }.min() ?? 0 }
-    private var maxMs: Double { successResults.compactMap { $0.ms }.max() ?? 0 }
-    private var lossPercent: Double {
-        guard !results.isEmpty else { return 0 }
-        let failed = results.filter { $0.ms == nil }.count
-        return Double(failed) / Double(results.count) * 100
-    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -91,6 +87,8 @@ struct PingView: View {
             .background(NS.bg0)
 
             Divider()
+
+            if let errorMessage { ToolErrorBanner(message: errorMessage) }
 
             HSplitView {
                 // Results table
@@ -256,7 +254,7 @@ struct PingView: View {
 
     /// What enables the Ping button; Return in a field checks the same.
     private var canStart: Bool {
-        !host.isEmpty && !(mode == .tcp && TCPPing.port(port) == nil)
+        !SystemToolInput.cleanHost(host).isEmpty && !(mode == .tcp && TCPPing.port(port) == nil)
     }
 
     private func submitPing() {
@@ -264,23 +262,40 @@ struct PingView: View {
     }
 
     private func startPing() {
-        let v = host.trimmingCharacters(in: .whitespaces)
-        if !v.isEmpty { ToolHistory.shared.add(.ping, v) }
-        results = []
+        let v = SystemToolInput.cleanHost(host)
+        // Copy/Export describe this run, even if the fields change later
+        log = PingLog(header: mode == .tcp ? "TCP ping \(v) port \(TCPPing.port(port).map(String.init) ?? port)" : "Ping \(v)")
         rawOutput = ""
+        errorMessage = nil
+        if mode == .icmp, let problem = SystemToolInput.hostProblem(v, tool: "ping")
+            ?? SystemToolInput.pingProblem(count: count, interval: interval, size: packetSize) {
+            errorMessage = problem
+            return
+        }
+        // Only hosts that pass the checks go into History
+        if !v.isEmpty { ToolHistory.shared.add(.ping, v) }
         isRunning = true
-        let c = Int(count) ?? 10
-        let i = interval.isEmpty ? "1" : interval
-        let s = packetSize.isEmpty ? "56" : packetSize
+        let trimmedCount = count.trimmingCharacters(in: .whitespaces)
+        let trimmedInterval = interval.trimmingCharacters(in: .whitespaces)
+        let trimmedSize = packetSize.trimmingCharacters(in: .whitespaces)
+        let c = Int(trimmedCount) ?? 10
+        let i = trimmedInterval.isEmpty ? "1" : trimmedInterval
+        let s = trimmedSize.isEmpty ? "56" : trimmedSize
         var seq = 0
         let id = UUID()
         runID = id
         if mode == .tcp { startTCPPing(id: id); return }
 
-        process = Shell.stream("/sbin/ping", args: ["-c", "\(c)", "-i", i, "-s", s, host],
+        process = Shell.stream("/sbin/ping", args: ["-c", "\(c)", "-i", i, "-s", s, v],
             onLine: { line in
                 guard runID == id else { return }  // line from a stopped run
                 self.rawOutput += line
+                // ping's own errors ("cannot resolve", "invalid count") go to
+                // the banner; keep the first so a repeated one doesn't flicker
+                if let err = SystemToolInput.pingError(line) {
+                    if self.errorMessage == nil { self.errorMessage = err }
+                    return
+                }
                 // Parse "icmp_seq=1 ... time=5.123 ms" or "Request timeout"
                 if line.contains("bytes from") {
                     let ms: Double?
@@ -293,12 +308,20 @@ struct PingView: View {
                         ms = nil
                     }
                     seq += 1
-                    self.results.append(PingResult(seq: seq, ms: ms, status: ms != nil ? "Reply" : "No reply"))
+                    self.log.append(PingResult(seq: seq, ms: ms, status: ms != nil ? "Reply" : "No reply"))
                 } else if line.contains("timeout") || line.contains("Timeout") {
                     seq += 1
-                    self.results.append(PingResult(seq: seq, ms: nil, status: "Timeout"))
+                    self.log.append(PingResult(seq: seq, ms: nil, status: "Timeout"))
                 } else if line.contains("---") || line.contains("packets transmitted") {
                     self.stats = line
+                    // ping prints no "Request timeout" line for the last
+                    // packet, so count any lost ones from its own summary
+                    if let sent = SystemToolInput.packetsTransmitted(line) {
+                        while self.log.sent < sent {
+                            seq += 1
+                            self.log.append(PingResult(seq: seq, ms: nil, status: "Timeout"))
+                        }
+                    }
                 }
             },
             onFinish: {
@@ -318,7 +341,7 @@ struct PingView: View {
             let resolved = await Task.detached { TCPPing.resolve(target, port: p) }.value
             guard runID == id else { return }
             guard let resolved else {
-                results.append(PingResult(seq: 1, ms: nil, status: "Couldn't resolve \(target)"))
+                log.append(PingResult(seq: 1, ms: nil, status: "Couldn't resolve \(target)"))
                 isRunning = false
                 return
             }
@@ -329,8 +352,8 @@ struct PingView: View {
                 let outcome = await Task.detached { TCPPing.probe(resolved.address, timeout: 2) }.value
                 guard runID == id else { return }
                 seq += 1
-                results.append(PingResult(seq: seq, ms: outcome.ms,
-                                          status: seq == 1 ? "\(outcome.status) · \(resolved.display)" : outcome.status))
+                log.append(PingResult(seq: seq, ms: outcome.ms,
+                                      status: seq == 1 ? "\(outcome.status) · \(resolved.display)" : outcome.status))
                 if total > 0 && seq >= total { break }
                 let wait = gap - Date().timeIntervalSince(began)
                 if wait > 0 { try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000)) }
@@ -348,9 +371,7 @@ struct PingView: View {
     }
 
     private func exportText() -> String {
-        var s = mode == .tcp ? "TCP ping \(host) port \(port)\n" : "Ping \(host)\n"
-        s += "sent \(results.count) · recv \(successResults.count) · loss \(String(format: "%.1f%%", lossPercent))\n"
-        s += "min \(String(format: "%.2f", minMs)) / avg \(String(format: "%.2f", avgMs)) / max \(String(format: "%.2f", maxMs)) ms\n\n"
+        var s = log.summaryText()
         s += "seq\ttime(ms)\tstatus\n"
         for r in results { s += "\(r.seq)\t\(r.ms.map { String(format: "%.3f", $0) } ?? "—")\t\(r.status)\n" }
         return s
@@ -363,16 +384,16 @@ struct PingView: View {
 
     @ViewBuilder
     private var countBadges: some View {
-        statBadge("Sent", "\(results.count)")
-        statBadge("Recv", "\(successResults.count)", color: .green)
-        statBadge("Loss", String(format: "%.1f%%", lossPercent), color: lossPercent > 0 ? .red : .green)
+        statBadge("Sent", "\(log.sent)")
+        statBadge("Recv", "\(log.received)", color: .green)
+        statBadge("Loss", String(format: "%.1f%%", log.lossPercent), color: log.lossPercent > 0 ? .red : .green)
     }
 
     @ViewBuilder
     private var latencyBadges: some View {
-        statBadge("Min", String(format: "%.2fms", minMs))
-        statBadge("Avg", String(format: "%.2fms", avgMs))
-        statBadge("Max", String(format: "%.2fms", maxMs))
+        statBadge("Min", String(format: "%.2fms", log.minMs))
+        statBadge("Avg", String(format: "%.2fms", log.avgMs))
+        statBadge("Max", String(format: "%.2fms", log.maxMs))
     }
 
     private func statBadge(_ label: String, _ value: String, color: Color = .primary) -> some View {
@@ -381,6 +402,57 @@ struct PingView: View {
             Text(label).font(.caption2).foregroundStyle(.secondary)
         }
         .fixedSize()
+    }
+}
+
+// MARK: - Results log
+
+/// A run's rows and totals. Only the newest `maxRows` rows are kept (a TCP
+/// ping with count 0 runs until Stop, at up to 5 rows a second), while the
+/// sent, received and timing totals cover every probe in the run.
+struct PingLog {
+    static let defaultMaxRows = 1000
+
+    /// What was run, for Copy/Export: "Ping host" or "TCP ping host port N".
+    let header: String
+    let maxRows: Int
+    private(set) var rows: [PingResult] = []
+    private(set) var sent = 0
+    private(set) var received = 0
+    private var totalMs = 0.0
+    private var fastest: Double?
+    private var slowest: Double?
+
+    init(header: String, maxRows: Int = PingLog.defaultMaxRows) {
+        self.header = header
+        self.maxRows = max(1, maxRows)
+    }
+
+    mutating func append(_ r: PingResult) {
+        sent += 1
+        if let ms = r.ms {
+            received += 1
+            totalMs += ms
+            fastest = min(fastest ?? ms, ms)
+            slowest = max(slowest ?? ms, ms)
+        }
+        rows.append(r)
+        if rows.count > maxRows { rows.removeFirst(rows.count - maxRows) }
+    }
+
+    var minMs: Double { fastest ?? 0 }
+    var maxMs: Double { slowest ?? 0 }
+    var avgMs: Double { received == 0 ? 0 : totalMs / Double(received) }
+    var lossPercent: Double { sent == 0 ? 0 : Double(sent - received) / Double(sent) * 100 }
+
+    /// The top of the text export: what was run, the totals, and a note
+    /// when older rows were let go. Ends with a blank line.
+    func summaryText() -> String {
+        var s = header + "\n"
+        s += "sent \(sent) · recv \(received) · loss \(String(format: "%.1f%%", lossPercent))\n"
+        s += "min \(String(format: "%.2f", minMs)) / avg \(String(format: "%.2f", avgMs)) / max \(String(format: "%.2f", maxMs)) ms\n"
+        if sent > rows.count { s += "Rows: the last \(rows.count) of \(sent)\n" }
+        return s + "\n"
     }
 }
 
@@ -479,5 +551,109 @@ enum TCPPing {
         case ENETUNREACH, ENETDOWN:   return .failed("Network unreachable")
         default:                      return .failed(String(cString: strerror(err)))
         }
+    }
+}
+
+// MARK: - System ping / traceroute input and errors
+
+/// Up-front checks for what Ping (ICMP mode) and Traceroute hand to the
+/// system tools, and plain-language versions of those tools' own errors.
+/// /sbin/ping and /usr/sbin/traceroute only handle IPv4, so an IPv6 address
+/// is caught here instead of failing as "unknown host".
+enum SystemToolInput {
+    /// The host as typed, without the spaces or line breaks a paste can bring.
+    static func cleanHost(_ text: String) -> String {
+        text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Hostnames and IPv4 addresses never contain a colon; IPv6 always does.
+    static func isIPv6Literal(_ host: String) -> Bool { host.contains(":") }
+
+    /// A problem with a (cleaned) host, or nil when it can be passed on.
+    static func hostProblem(_ host: String, tool: String) -> String? {
+        if isIPv6Literal(host) {
+            return tool == "ping"
+                ? "macOS ping works with IPv4 only. To reach an IPv6 address, switch the mode to TCP."
+                : "macOS traceroute works with IPv4 only, so it can't trace an IPv6 address."
+        }
+        if host.hasPrefix("-") { return "A host name can't start with a dash." }
+        if host.contains(where: { $0.isWhitespace }) { return "A host name can't contain spaces." }
+        return nil
+    }
+
+    /// Ping's settings. Empty fields use the defaults, as before.
+    static func pingProblem(count: String, interval: String, size: String) -> String? {
+        let c = count.trimmingCharacters(in: .whitespaces)
+        if !c.isEmpty && (Int(c) ?? 0) < 1 { return "Count must be a whole number, 1 or more." }
+        let i = interval.trimmingCharacters(in: .whitespaces)
+        if !i.isEmpty && !((Double(i) ?? 0) > 0) { return "Interval must be a number of seconds, like 1 or 0.5." }
+        let s = size.trimmingCharacters(in: .whitespaces)
+        if !s.isEmpty, !(0...65507).contains(Int(s) ?? -1) { return "Size must be a whole number from 0 to 65507." }
+        return nil
+    }
+
+    /// The packet count from ping's summary line
+    /// ("3 packets transmitted, 2 packets received, 33.3% packet loss").
+    static func packetsTransmitted(_ line: String) -> Int? {
+        guard let r = line.range(of: " packets transmitted") else { return nil }
+        let before = line[..<r.lowerBound]
+        let digits = before.reversed().prefix(while: { $0.isNumber })
+        return Int(String(digits.reversed()))
+    }
+
+    static func maxHopsProblem(_ text: String) -> String? {
+        let m = text.trimmingCharacters(in: .whitespaces)
+        if !m.isEmpty, !(1...255).contains(Int(m) ?? 0) { return "Max hops must be a whole number from 1 to 255." }
+        return nil
+    }
+
+    /// A plain version of an error line from /sbin/ping, or nil when the
+    /// line isn't an error.
+    static func pingError(_ line: String) -> String? {
+        guard let msg = message(line, prefix: "ping: ") else { return nil }
+        if let name = between(msg, "cannot resolve ", ": Unknown host") { return unknownHost(name) }
+        if msg.hasPrefix("invalid count") { return "Count must be a whole number, 1 or more." }
+        if msg.hasPrefix("invalid timing interval") { return "Interval must be a number of seconds, like 1 or 0.5." }
+        if msg.contains("interval too short") { return "That interval is too short for macOS ping. Try a longer one." }
+        if msg.hasPrefix("packet size too large"), let most = msg.split(separator: ">").last {
+            return "That size is too large. The most ping allows is \(most.trimmingCharacters(in: .whitespaces)) bytes."
+        }
+        if let plain = sendError(msg) { return plain }
+        return "ping says: \(msg)"
+    }
+
+    /// A plain version of an error line from /usr/sbin/traceroute, or nil
+    /// when the line isn't an error.
+    static func tracerouteError(_ line: String) -> String? {
+        guard let msg = message(line, prefix: "traceroute: ") else { return nil }
+        if msg.hasPrefix("unknown host ") { return unknownHost(String(msg.dropFirst("unknown host ".count))) }
+        if msg.contains("max ttl") { return "Max hops must be a whole number from 1 to 255." }
+        if let plain = sendError(msg) { return plain }
+        return "traceroute says: \(msg)"
+    }
+
+    // The text after "ping: " or "traceroute: ". Warnings aren't failures.
+    private static func message(_ line: String, prefix: String) -> String? {
+        let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard t.hasPrefix(prefix) else { return nil }
+        let msg = String(t.dropFirst(prefix.count))
+        return msg.hasPrefix("Warning") ? nil : msg
+    }
+
+    private static func unknownHost(_ name: String) -> String {
+        "Couldn't find a host named \(name.trimmingCharacters(in: .whitespaces)). Check the spelling."
+    }
+
+    private static func sendError(_ msg: String) -> String? {
+        if msg.contains("No route to host") { return "There's no route to that host. Check your network connection." }
+        if msg.contains("Network is unreachable") { return "The network can't be reached. Check your connection." }
+        if msg.contains("Host is down") { return "That host is down or not answering." }
+        if msg.contains("Message too long") { return "Packets that large can't be sent. Try a smaller size." }
+        return nil
+    }
+
+    private static func between(_ s: String, _ start: String, _ end: String) -> String? {
+        guard let a = s.range(of: start), let b = s.range(of: end, range: a.upperBound..<s.endIndex) else { return nil }
+        return String(s[a.upperBound..<b.lowerBound])
     }
 }

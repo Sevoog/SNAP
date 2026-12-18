@@ -12,8 +12,8 @@
 // "Check for Updates…" only contacts GitHub when clicked. Automatic checks
 // (at most once a day) are off until the user turns them on; SNAP asks once,
 // after the Quick Tour or the "What's new" sheet. The choice can be changed
-// from the checkbox shown after any "Check for Updates…" (up to date, update
-// available, or couldn't check). It moves to the Settings window later.
+// in Settings > General (from 1.6.0; in 1.5.10 it was a checkbox shown with
+// each check's result).
 //
 // A check sends GitHub the request itself (so your IP address) and SNAP's
 // version in the User-Agent. It uses an ephemeral session, so no cookies or
@@ -151,11 +151,18 @@ final class UpdateChecker: ObservableObject {
         It never downloads or installs anything on its own.
 
         Each check sends GitHub your IP address and SNAP's version, nothing else. \
-        To change this later, choose SNAP > Check for Updates…
+        To change this later, choose SNAP > Settings.
         """
         alert.addButton(withTitle: "Check Automatically")
         alert.addButton(withTitle: "Not Now")
         autoCheck = alert.runModal() == .alertFirstButtonReturn
+    }
+
+    /// Settings > General's checkbox. It counts as the answer to the
+    /// one-time question, so that question isn't asked afterward.
+    func setAutoCheck(_ on: Bool) {
+        defaults.set(true, forKey: Keys.askedAboutAutoCheck)
+        if autoCheck != on { autoCheck = on }
     }
 
     // MARK: Checking
@@ -243,26 +250,11 @@ final class UpdateChecker: ObservableObject {
 
     // MARK: Alerts
 
-    /// The checkbox under a manual check's result, for turning automatic
-    /// checks on or off.
-    static let autoCheckLabel = "Check for updates automatically"
-
-    /// Runs `alert` with the automatic-checks checkbox under it and saves
-    /// the checkbox when the alert closes.
-    private func runWithAutoCheckBox(_ alert: NSAlert) {
-        alert.showsSuppressionButton = true
-        alert.suppressionButton?.title = Self.autoCheckLabel
-        alert.suppressionButton?.state = autoCheck ? .on : .off
-        alert.runModal()
-        let ticked = alert.suppressionButton?.state == .on
-        if ticked != autoCheck { autoCheck = ticked }
-    }
-
     private func showUpToDate() {
         let alert = NSAlert()
         alert.messageText = "You're up to date"
         alert.informativeText = "SNAP \(currentVersion) is the latest version."
-        runWithAutoCheckBox(alert)
+        alert.runModal()
     }
 
     private func showFailure(status: Int, error: Error?) {
@@ -277,7 +269,7 @@ final class UpdateChecker: ObservableObject {
         default:
             alert.informativeText = error?.localizedDescription ?? "GitHub didn't answer. Check your connection and try again."
         }
-        runWithAutoCheckBox(alert)
+        alert.runModal()
     }
 }
 
@@ -314,10 +306,6 @@ struct UpdateAvailableSheet: View {
             .frame(minHeight: 220, maxHeight: 340)
             .background(NS.bg2)
             .clipShape(RoundedRectangle(cornerRadius: 8))
-            Toggle(UpdateChecker.autoCheckLabel, isOn: $checker.autoCheck)
-                .toggleStyle(.checkbox)
-                .font(.system(size: 12))
-                .foregroundStyle(NS.text1)
             HStack {
                 Button("Skip This Version") { checker.skip(release) }
                 Spacer()
@@ -340,20 +328,14 @@ struct UpdateAvailableSheet: View {
 /// release; a release with nothing visible to announce leaves `items` empty
 /// and shows no sheet.
 enum WhatsNew {
-    static let version = "1.5.10"
+    static let version = "1.6.0"
     static let items: [(symbol: String, title: String, detail: String)] = [
-        ("return", "Return runs every tool",
-         "Type a host and press Return to start. ⌘Return still works."),
-        ("stop.circle", "Stop really stops",
-         "Port Scan, Network Map, MTR, MTU Discovery, and Bulk Discovery stop right away and keep what they found."),
-        ("speedometer", "Speed Test fixes",
-         "Larger tests upload the full amount, a failed test isn't saved to history, and the history chart shows download and upload side by side."),
-        ("lock.shield", "More from the SSL/TLS Checker",
-         "It now shows the TLS version, cipher, key, issuer, and whether macOS trusts the certificate."),
-        ("power", "Wake-on-LAN remembers devices",
-         "Devices you add are saved between launches, and each has a Delete button."),
-        ("exclamationmark.bubble", "No more silent failures",
-         "Tools that used to fail quietly or look like they worked now say what went wrong."),
+        ("rectangle.grid.2x2", "Status Board 2.0",
+         "Make several boards from templates, rotate between them, size tiles Small, Wide, or Large, and see alerts across the room. Open it with ⌘⇧B."),
+        ("square.grid.3x3.square", "Desktop widgets",
+         "Five SNAP widgets for the desktop and Notification Center, including a Speed Test you can run from the widget. Right-click the desktop and choose Edit Widgets…."),
+        ("gearshape", "A Settings window",
+         "Choose SNAP > Settings (⌘,) to set up login, updates, themes, and alerts, see and clear saved history, forget saved passwords, and reset layouts."),
     ]
 
     static let lastSeenKey = "com.sevagbardakjian.snap.whatsNew.lastSeenVersion"

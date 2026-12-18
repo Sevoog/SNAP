@@ -27,13 +27,17 @@ final class CommandPaletteManager: ObservableObject {
 struct PaletteCommand: Identifiable {
     enum Kind { case nav, theme, action, run }
 
-    let id = UUID()
     let section: String
     let icon: String
     let title: String
     let subtitle: String
     let kind: Kind
     let perform: @MainActor () -> Void
+
+    /// The same command keeps the same ID every time the list is built, so
+    /// the list can scroll to the selected row. Titles are unique within a
+    /// section.
+    var id: String { "\(section)/\(title)" }
 }
 
 extension PaletteCommand.Kind {
@@ -92,7 +96,7 @@ enum CommandRegistry {
                          title: "Enter Status Board",
                          subtitle: "Full-screen ambient display · ⌘⇧B",
                          kind: .action) {
-            StatusBoardManager.shared.isPresented = true
+            StatusBoardManager.shared.show()
         })
         out.append(.init(section: "Actions", icon: "doc.text",
                          title: "Save Session Report…",

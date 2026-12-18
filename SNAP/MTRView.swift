@@ -6,7 +6,8 @@
 // Additional attribution term (GPL-3.0 section 7(b)): see NOTICE.md
 //
 // Two phases:
-//   1. Discover the path with one traceroute (`/usr/sbin/traceroute -n -q1 -m N`)
+//   1. Discover the path with one traceroute (`/usr/sbin/traceroute -n -q1 -m N`,
+//      plus `-I` when Trace with is set to ICMP)
 //   2. Spawn a continuous ping per hop (`/sbin/ping -i 1 <hop>`); each
 //      reply updates the hop's running stats (Welford for stddev).
 //
@@ -68,6 +69,28 @@ struct MTRHop: Identifiable {
     }
 }
 
+/// How MTR's one-time route discovery probes the path. UDP is traceroute's
+/// default. ICMP (`traceroute -I`, no admin rights needed) reaches hosts that
+/// drop UDP probes but answer ping. The choice is saved in SNAP's preferences.
+enum MTRTraceMethod: String, CaseIterable, Identifiable {
+    case udp, icmp
+
+    var id: String { rawValue }
+    var label: String { self == .udp ? "UDP" : "ICMP" }
+
+    static let defaultsKey = "com.sevagbardakjian.snap.mtr.traceMethod"
+    static let help = "ICMP finds the route to hosts that ignore UDP traceroute probes."
+
+    /// The saved choice, or UDP when nothing (or something unknown) is saved.
+    static func load(from defaults: UserDefaults) -> MTRTraceMethod {
+        defaults.string(forKey: defaultsKey).flatMap(MTRTraceMethod.init(rawValue:)) ?? .udp
+    }
+
+    func save(to defaults: UserDefaults) {
+        defaults.set(rawValue, forKey: Self.defaultsKey)
+    }
+}
+
 @MainActor
 final class MTRModel: ObservableObject {
     @Published var hops: [MTRHop] = []
@@ -77,6 +100,15 @@ final class MTRModel: ObservableObject {
     @Published var maxHops: Int = 25
     @Published var elapsed: TimeInterval = 0
     @Published var error: String = ""
+    @Published var traceMethod: MTRTraceMethod {
+        didSet { traceMethod.save(to: defaults) }
+    }
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        self.traceMethod = MTRTraceMethod.load(from: defaults)
+    }
 
     enum Phase: String {
         case idle, discovering, running, stopped
@@ -171,7 +203,7 @@ final class MTRModel: ObservableObject {
         let t = target.trimmingCharacters(in: .whitespaces)
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/sbin/traceroute")
-        proc.arguments = ["-n", "-q", "1", "-m", String(maxHops), "-w", "2", t]
+        proc.arguments = Self.tracerouteArguments(target: t, maxHops: maxHops, method: traceMethod)
         let pipe = Pipe()
         proc.standardOutput = pipe
         proc.standardError = pipe
@@ -188,7 +220,43 @@ final class MTRModel: ObservableObject {
             }
         }
         if discoveryProcess === proc { discoveryProcess = nil }
-        return Self.parseTraceroute(out)
+        // With ICMP the target normally answers the trace itself, and then
+        // this adds nothing. It still helps when it doesn't.
+        return Self.withDestination(Self.parseTraceroute(out), destination: Self.parseDestination(out))
+    }
+
+    /// The traceroute arguments for path discovery: numeric output, one probe
+    /// per hop, a 2 s wait, and `-I` for ICMP echo probes instead of UDP.
+    nonisolated static func tracerouteArguments(target: String, maxHops: Int, method: MTRTraceMethod) -> [String] {
+        (method == .icmp ? ["-I"] : []) + ["-n", "-q", "1", "-m", String(maxHops), "-w", "2", target]
+    }
+
+    /// The target's address from traceroute's header line
+    /// ("traceroute to example.com (192.0.2.1), 25 hops max, 52 byte packets").
+    static func parseDestination(_ out: String) -> String? {
+        for raw in out.split(separator: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("traceroute to "),
+                  let open = line.firstIndex(of: "("),
+                  let close = line[open...].firstIndex(of: ")") else { continue }
+            let ip = String(line[line.index(after: open)..<close])
+            return ip.isEmpty ? nil : ip
+        }
+        return nil
+    }
+
+    /// Makes sure the target itself gets pinged. A host that ignores the
+    /// UDP probes never shows up in the trace, which then ends in rows of
+    /// "*". Those trailing rows are folded into one "*" row and the target
+    /// is added after it. Its hop number is then a best guess.
+    static func withDestination(_ path: [String], destination: String?) -> [String] {
+        guard let destination, !path.isEmpty, !path.contains(destination) else { return path }
+        var trimmed = path
+        var dropped = false
+        while trimmed.last == "*" { trimmed.removeLast(); dropped = true }
+        if dropped { trimmed.append("*") }
+        trimmed.append(destination)
+        return trimmed
     }
 
     /// Parses macOS `traceroute -n` output. Lines look like:
@@ -329,6 +397,18 @@ struct MTRView: View {
                     .foregroundStyle(NS.text2)
                     .frame(width: 24)
             }
+
+            HStack(spacing: 4) {
+                Text("Trace with").font(.caption).foregroundStyle(.secondary)
+                Picker("Trace with", selection: $model.traceMethod) {
+                    ForEach(MTRTraceMethod.allCases) { Text($0.label).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+                .disabled(model.isRunning)
+            }
+            .help(MTRTraceMethod.help)
 
             Spacer()
 

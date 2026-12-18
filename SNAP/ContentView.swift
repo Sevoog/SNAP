@@ -7,6 +7,7 @@
 
 import SwiftUI
 import Darwin
+import CoreWLAN
 import UniformTypeIdentifiers
 // SidebarFooter exposes a `Timer.publish(…).autoconnect()` property, whose
 // type (Publishers.Autoconnect) comes from Combine. Without the explicit
@@ -41,6 +42,12 @@ struct NS {
     static var inkColors: Bool  { ThemeManager.shared.current.inkColors }
     /// Icon / label color on an `amber` fill.
     static var onAmber:   Color { ThemeManager.shared.current.onAmber }
+    /// An accent used as small text on `bg`: the same hue, nudged toward the
+    /// primary text color just enough to reach 4.5:1. Daylight's amber and
+    /// the Nord and Solarized reds fall short on their own.
+    static func readable(_ accent: Color, on bg: Color) -> Color {
+        ThemeContrast.readable(accent, on: bg, toward: text1)
+    }
 }
 
 // MARK: - Tab Definition
@@ -276,6 +283,109 @@ private struct TabVisibilityModifier: ViewModifier {
     }
 }
 
+// MARK: - Main window visibility
+
+/// When the main window's automatic checks run. Pure, for tests.
+enum BackgroundActivity {
+    /// Whether the main window can be seen: open, not minimized, SNAP not
+    /// hidden (⌘H), and at least part of it on screen. macOS reports a
+    /// window that's fully covered by other windows, or on another Space,
+    /// as not visible (`occlusionVisible` false).
+    static func mainWindowVisible(isOpen: Bool, isMiniaturized: Bool,
+                                  appHidden: Bool, occlusionVisible: Bool) -> Bool {
+        isOpen && !isMiniaturized && !appHidden && occlusionVisible
+    }
+
+    /// Whether a main window check runs: the sidebar's online check
+    /// (`tabActive` left true) or the connection summary's pings and
+    /// lookups (also only while its tab is selected). They pause while the
+    /// window can't be seen and refresh right away when it can again.
+    static func windowCheckRuns(windowVisible: Bool, tabActive: Bool = true) -> Bool {
+        windowVisible && tabActive
+    }
+}
+
+/// Whether SNAP's main window can be seen right now. Set by
+/// `MainWindowVisibilityTracker`; false while the window is closed.
+@MainActor
+final class MainWindowVisibility: ObservableObject {
+    static let shared = MainWindowVisibility()
+    @Published private(set) var isVisible = false
+
+    func set(_ visible: Bool) {
+        guard visible != isVisible else { return }
+        isVisible = visible
+        FavoritesManager.shared.setMainWindowVisible(visible)
+    }
+}
+
+/// Watches the window it's in (the main window) and reports to
+/// `MainWindowVisibility` when it's closed, minimized, hidden with SNAP
+/// (⌘H), or fully covered, and when it can be seen again.
+struct MainWindowVisibilityTracker: NSViewRepresentable {
+    func makeNSView(context: Context) -> TrackerView { TrackerView() }
+    func updateNSView(_ nsView: TrackerView, context: Context) {}
+
+    final class TrackerView: NSView {
+        private var tokens: [NSObjectProtocol] = []
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            stopObserving()
+            // Async: this can run during a SwiftUI update, which mustn't
+            // publish changes.
+            guard let window else {
+                DispatchQueue.main.async { MainWindowVisibility.shared.set(false) }
+                return
+            }
+            let nc = NotificationCenter.default
+            let windowEvents: [Notification.Name] = [
+                NSWindow.didChangeOcclusionStateNotification,
+                NSWindow.didMiniaturizeNotification,
+                NSWindow.didDeminiaturizeNotification,
+                NSWindow.didBecomeKeyNotification,
+            ]
+            for name in windowEvents {
+                tokens.append(nc.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                    self?.report()
+                })
+            }
+            tokens.append(nc.addObserver(forName: NSWindow.willCloseNotification, object: window,
+                                         queue: .main) { _ in
+                // Delivered on the main queue, so this is on the main actor
+                MainActor.assumeIsolated { MainWindowVisibility.shared.set(false) }
+            })
+            let appEvents: [Notification.Name] = [
+                NSApplication.didHideNotification,
+                NSApplication.didUnhideNotification,
+                NSApplication.didBecomeActiveNotification,
+            ]
+            for name in appEvents {
+                tokens.append(nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                    self?.report()
+                })
+            }
+            DispatchQueue.main.async { [weak self] in self?.report() }
+        }
+
+        private func report() {
+            guard let window else { MainWindowVisibility.shared.set(false); return }
+            MainWindowVisibility.shared.set(BackgroundActivity.mainWindowVisible(
+                isOpen: window.isVisible,
+                isMiniaturized: window.isMiniaturized,
+                appHidden: NSApp.isHidden,
+                occlusionVisible: window.occlusionState.contains(.visible)))
+        }
+
+        private func stopObserving() {
+            tokens.forEach { NotificationCenter.default.removeObserver($0) }
+            tokens = []
+        }
+
+        deinit { tokens.forEach { NotificationCenter.default.removeObserver($0) } }
+    }
+}
+
 // MARK: - Root Content View
 
 struct ContentView: View {
@@ -314,6 +424,8 @@ struct ContentView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(NS.bg0)
+        .background(MainWindowTracker())   // lets Settings bring this window forward
+        .background(MainWindowVisibilityTracker())   // pauses window checks while it can't be seen
         // Follows the theme (was hard-coded .dark, which broke Daylight's
         // tables, text fields, and secondary text).
         .preferredColorScheme(themeMgr.current.colorScheme)
@@ -339,6 +451,11 @@ struct ContentView: View {
             UpdateAvailableSheet(release: release)
         }
         .onAppear {
+            // A tab asked for while the window was closed (a widget's "Run test").
+            if let tab = handoff.requestedTab {
+                selectedTab = tab
+                handoff.clearRequestedTab()
+            }
             // After the window is up, so prompts don't open over nothing.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { runLaunchPrompts() }
         }
@@ -365,15 +482,24 @@ struct ContentView: View {
                 StatusBoardView(bwMonitor: statusBoardBW)
                     .transition(.opacity)
                     .ignoresSafeArea()
+                    // The Bandwidth tile starts this; stop it with the board.
+                    .onDisappear { statusBoardBW.stop() }
             }
         }
         .animation(.easeInOut(duration: 0.18), value: palette.isPresented)
         .animation(.easeInOut(duration: 0.22), value: statusBoard.isPresented)
+        // The palette and the in-window board never show together: one
+        // hidden under the other would still take Esc and the arrow keys.
+        .onChange(of: statusBoard.isPresented) { _, shown in
+            if shown { palette.isPresented = false }
+        }
         // Global keyboard shortcuts. Hidden buttons in a Group, opacity 0,
         // so the shortcuts fire from anywhere without stealing focus.
         .background(
             Group {
-                Button("") { palette.toggle() }
+                Button("") {
+                    if Self.paletteShortcutWorks(boardOpen: statusBoard.isPresented) { palette.toggle() }
+                }
                     .keyboardShortcut("k", modifiers: .command)
                 Button("") { statusBoard.toggle() }
                     .keyboardShortcut("b", modifiers: [.command, .shift])
@@ -393,7 +519,9 @@ struct ContentView: View {
         let defaults = UserDefaults.standard
         let lastSeen = defaults.string(forKey: WhatsNew.lastSeenKey)
         defaults.set(AppInfo.version, forKey: WhatsNew.lastSeenKey)
-        if WhatsNew.shouldShow(lastSeen: lastSeen, hasOnboarded: true, current: AppInfo.version) {
+        // A first install just saw the Quick Tour, so it skips "What's new".
+        if WhatsNew.shouldShow(lastSeen: lastSeen, hasOnboarded: onboarding.onboardedBeforeLaunch,
+                               current: AppInfo.version) {
             showWhatsNew = true
         } else {
             askAboutUpdatesSoon()
@@ -425,7 +553,11 @@ struct ContentView: View {
                     .allowsHitTesting(active)
                     // Disabled while hidden so a hidden tab's keyboard
                     // shortcuts (Return-to-scan, etc.) can't fire from here.
-                    .disabled(!active)
+                    // Also while the ⌘K palette or the Status Board covers it,
+                    // so Return goes to the palette, not the tool behind it.
+                    .disabled(!Self.tabTakesInput(active: active,
+                                                  paletteOpen: palette.isPresented,
+                                                  boardOpen: statusBoard.isPresented))
                     .accessibilityHidden(!active)
                     .zIndex(active ? 1 : 0)
                     .environment(\.isActiveTab, active)
@@ -434,6 +566,19 @@ struct ContentView: View {
         .environment(\.activeTabTitle, selectedTab.windowTitle)
         .onAppear { openedTabs.insert(selectedTab) }
         .onChange(of: selectedTab) { _, tab in openedTabs.insert(tab) }
+    }
+
+    /// ⌘K does nothing while the in-window Status Board covers the window:
+    /// the palette would open underneath it, out of sight. Esc closes the
+    /// board first.
+    static func paletteShortcutWorks(boardOpen: Bool) -> Bool {
+        !boardOpen
+    }
+
+    /// Whether a tool tab's controls and keyboard shortcuts work: only the
+    /// selected tab, and only while nothing covers it.
+    static func tabTakesInput(active: Bool, paletteOpen: Bool, boardOpen: Bool) -> Bool {
+        active && !paletteOpen && !boardOpen
     }
 
     @ViewBuilder
@@ -602,7 +747,7 @@ struct DarkSidebar: View {
                     .placeholder(when: searchText.isEmpty) {
                         Text("Search tools…")
                             .font(.system(size: 11))
-                            .foregroundStyle(NS.text4)
+                            .foregroundStyle(NS.text3)
                     }
                 if !searchText.isEmpty {
                     Button { searchText = "" } label: {
@@ -667,7 +812,9 @@ struct SidebarFooter: View {
     @State private var showAbout = false
     @State private var pingMs: String = "—"
     private var themeMgr = ThemeManager.shared
+    @ObservedObject private var windowVis = MainWindowVisibility.shared
 
+    /// Ticks every 15 s; a tick checks only while the window can be seen.
     let timer = Timer.publish(every: 15, on: .main, in: .common).autoconnect()
 
     var body: some View {
@@ -714,8 +861,17 @@ struct SidebarFooter: View {
         .sheet(isPresented: $showAbout) {
             AboutSheet()
         }
-        .onAppear { checkConnectivity() }
-        .onReceive(timer) { _ in checkConnectivity() }
+        .onAppear { if checksRun { checkConnectivity() } }
+        .onReceive(timer) { _ in if checksRun { checkConnectivity() } }
+        // Paused while the window is closed, minimized, hidden, or fully
+        // covered; checks again as soon as it can be seen.
+        .onChange(of: windowVis.isVisible) { _, visible in
+            if visible { checkConnectivity() }
+        }
+    }
+
+    private var checksRun: Bool {
+        BackgroundActivity.windowCheckRuns(windowVisible: windowVis.isVisible)
     }
 
     private func checkConnectivity() {
@@ -865,7 +1021,9 @@ struct DarkNavRow: View {
                     .frame(width: 14)
                 Text(tab.rawValue)
                     .font(.system(size: 12))
-                    .foregroundStyle(isSelected ? (ink ? NS.bg2 : NS.amber) : NS.text2)
+                    .foregroundStyle(isSelected
+                                     ? (ink ? NS.bg2 : NS.readable(NS.amber, on: ThemeContrast.flatten(NS.amber.opacity(0.10), over: NS.bg2)))
+                                     : NS.text2)
                 Spacer()
             }
             .padding(.horizontal, 10)
@@ -961,7 +1119,7 @@ struct DashboardView: View {
                 .foregroundStyle(NS.text3)
             Text(verbatim: "\(layout.pinned.count) of \(DashCardSpec.catalog.count)")
                 .font(.system(size: 10, design: .monospaced))
-                .foregroundStyle(NS.text4)
+                .foregroundStyle(NS.text3)
             Spacer()
             Button {
                 CommandPaletteManager.shared.isPresented = true
@@ -981,7 +1139,7 @@ struct DashboardView: View {
             .buttonStyle(.plain)
             .help("Open Command Palette (⌘K)")
             Button {
-                StatusBoardManager.shared.isPresented = true
+                StatusBoardManager.shared.show()
             } label: {
                 Label("Status Board", systemImage: "tv")
                     .font(.system(size: 11))
@@ -1136,17 +1294,19 @@ final class BandwidthDashMonitor: ObservableObject {
     @Published var rxHistory: [Double] = Array(repeating: 0, count: 30)
     @Published var txHistory: [Double] = Array(repeating: 0, count: 30)
     @Published var isRunning = false
+    /// The interface being watched: the one that carries the default route.
+    @Published private(set) var interfaceName: String?
+    /// e.g. "en7 · Ethernet", for the Status Board's Iface cell.
+    @Published private(set) var interfaceLabel = "None"
 
     private var timer: Timer?
-    private var lastRx: UInt64 = 0
-    private var lastTx: UInt64 = 0
-    private var lastTime = Date()
+    private var rates = InterfaceRateTracker()
 
     func start() {
         guard !isRunning else { return }
         isRunning = true
-        (lastRx, lastTx) = getBytes()
-        lastTime = Date()
+        rates.reset()
+        _ = read(at: Date())
         timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             self?.sample()
         }
@@ -1157,14 +1317,9 @@ final class BandwidthDashMonitor: ObservableObject {
     }
 
     private func sample() {
-        let now = Date()
-        let (rx, tx) = getBytes()
-        let elapsed = now.timeIntervalSince(lastTime)
-        guard elapsed > 0 else { return }
-
-        // Guard against counter wrap/reset
-        let rxRate = rx >= lastRx ? Double(rx - lastRx) / elapsed : 0
-        let txRate = tx >= lastTx ? Double(tx - lastTx) / elapsed : 0
+        // nil: first reading on a new interface, or its counters reset.
+        guard let r = read(at: Date()) else { return }
+        let rxRate = r.rx, txRate = r.tx
 
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -1173,26 +1328,25 @@ final class BandwidthDashMonitor: ObservableObject {
             self.rxHistory.append(rxRate); if self.rxHistory.count > 30 { self.rxHistory.removeFirst() }
             self.txHistory.append(txRate); if self.txHistory.count > 30 { self.txHistory.removeFirst() }
         }
-
-        lastRx = rx; lastTx = tx; lastTime = now
     }
 
-    private func getBytes() -> (UInt64, UInt64) {
-        var ifaddr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifaddr) == 0 else { return (0, 0) }
-        defer { freeifaddrs(ifaddr) }
-        var ptr = ifaddr
-        while let ifa = ptr {
-            let name = String(cString: ifa.pointee.ifa_name)
-            if name == "en0",
-               let sa = ifa.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_LINK),
-               let data = ifa.pointee.ifa_data {
-                let d = data.assumingMemoryBound(to: if_data.self).pointee
-                return (UInt64(d.ifi_ibytes), UInt64(d.ifi_obytes))
-            }
-            ptr = ifa.pointee.ifa_next
+    /// Reads the default-route interface's counters, following the route
+    /// when it moves. With no default route, keeps the last interface.
+    private func read(at now: Date) -> (rx: Double, tx: Double)? {
+        guard let iface = RouteInfo.defaultInterface() ?? interfaceName else { return (0, 0) }
+        if iface != interfaceName {
+            interfaceName = iface
+            interfaceLabel = Self.label(for: iface, wifi: CWWiFiClient.shared().interface()?.interfaceName)
         }
-        return (0, 0)
+        return rates.rate(interface: iface, counters: InterfaceCounters.bytes(iface), at: now)
+    }
+
+    /// "en0 · Wi-Fi", "en7 · Ethernet", "utun4 · VPN", or just the name.
+    static func label(for iface: String, wifi: String?) -> String {
+        if iface == wifi { return "\(iface) · Wi-Fi" }
+        if iface.hasPrefix("utun") || iface.hasPrefix("ipsec") { return "\(iface) · VPN" }
+        if iface.hasPrefix("en") { return "\(iface) · Ethernet" }
+        return iface
     }
 
     private func formatRate(_ bps: Double) -> String {

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Widget extensions must be sandboxed. The widgets only read the
+	     snapshot SNAP writes to the shared app group container; they have
+	     no network access. The Team ID comes from the signing team at build
+	     or release time; it isn't written here. -->
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>$(TeamIdentifierPrefix)com.sevagbardakjian.snap</string>
+	</array>
+</dict>
+</plist>

@@ -46,6 +46,13 @@ final class BonjourBrowser: ObservableObject {
     static let searchWindow: TimeInterval = 5
     private var searchTimer: DispatchWorkItem?
     private var resolver: BonjourResolver?
+    /// Set by pause() while the tab is hidden; resume() starts browsing again.
+    private(set) var isPaused = false
+    /// Services kept on screen from before a pause that haven't been seen
+    /// again since resume(). Dropped when the search window ends.
+    private var unconfirmed: Set<String> = []
+
+    static func serviceKey(name: String, type: String) -> String { name + "\u{0}" + type }
 
     // All service definitions — matches the screenshot
     let serviceDefs: [BonjourServiceDef] = [
@@ -72,6 +79,8 @@ final class BonjourBrowser: ObservableObject {
     ]
 
     private var browsers: [NWBrowser] = []
+    /// Browsers in this search that failed (not for Local Network access)
+    private var failedBrowsers = 0
     // Sentinel id for "All Services" — checked by label, not mdnsType
     let allServicesDef = BonjourServiceDef(label: "All Services", mdnsType: "__all__", icon: "square.grid.2x2")
 
@@ -90,14 +99,27 @@ final class BonjourBrowser: ObservableObject {
         resolver?.cancel()
         resolver = nil
         services = []
+        unconfirmed = []
+        failedBrowsers = 0
+        isPaused = false
         errorMessage = nil
         selectedDef = def
         isSearching = true
 
         searchTimer?.cancel()
-        let timer = DispatchWorkItem { [weak self] in self?.isSearching = false }
+        let timer = DispatchWorkItem { [weak self] in
+            self?.isSearching = false
+            self?.dropUnconfirmed()
+        }
         searchTimer = timer
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.searchWindow, execute: timer)
+    }
+
+    /// A browser hit a blocking state: does that end the whole search? Yes
+    /// when Local Network access was denied (that stops every browser), or
+    /// once every browser in the search has failed.
+    static func searchEnded(policyDenied: Bool, failed: Int, total: Int) -> Bool {
+        policyDenied || failed >= total
     }
 
     /// True when a browser state means browsing can't work: failed outright,
@@ -135,6 +157,9 @@ final class BonjourBrowser: ObservableObject {
                     case .added(let result):
                         if case let .service(name, type, domain, _) = result.endpoint {
                             let svc = BonjourService(name: name, type: type, domain: domain)
+                            self.unconfirmed.remove(Self.serviceKey(name: name, type: type))
+                            // Another browser failed earlier; this one found something
+                            if self.errorMessage == Self.searchFailedMessage { self.errorMessage = nil }
                             // Deduplicate on name+type combo for all-services view
                             if !self.services.contains(where: { $0.name == name && $0.type == type }) {
                                 self.services.append(svc)
@@ -156,14 +181,21 @@ final class BonjourBrowser: ObservableObject {
             if Self.isBlocking(state) {
                 // Used to be cancelled silently, leaving an endless spinner.
                 // Services already found stay listed unless access was denied.
-                if Self.isPolicyDenied(state) {
+                let denied = Self.isPolicyDenied(state)
+                if case .failed = state, !denied { self.failedBrowsers += 1 }
+                if case .failed = state { browser.cancel() }
+                // In All Services, one of the 20 browsers failing doesn't end
+                // the search: the others keep looking.
+                guard Self.searchEnded(policyDenied: denied, failed: self.failedBrowsers,
+                                       total: self.browsers.count) else { return }
+                self.dropUnconfirmed()
+                if denied {
                     self.errorMessage = Self.localNetworkDeniedMessage
                 } else if self.services.isEmpty {
                     self.errorMessage = Self.searchFailedMessage
                 }
                 self.isSearching = false
                 self.searchTimer?.cancel()
-                if case .failed = state { browser.cancel() }
             } else if case .ready = state, self.errorMessage != nil {
                 // Access granted while waiting
                 self.errorMessage = nil
@@ -186,6 +218,36 @@ final class BonjourBrowser: ObservableObject {
         resolver = nil
         searchTimer?.cancel()
         isSearching = false
+        isPaused = false
+    }
+
+    /// The tab was hidden: stop browsing and resolving, but keep the list
+    /// and the chosen service type on screen.
+    func pause() {
+        guard !browsers.isEmpty || resolver != nil else { return }
+        stop()
+        isPaused = true
+    }
+
+    /// The tab is showing again: browse the same service type. Services
+    /// already listed stay (and stay selected) if they answer again within
+    /// the search window; ones that went away while paused are then removed.
+    func resume() {
+        guard isPaused, let def = selectedDef else { return }
+        let kept = services
+        if def.id == allServicesDef.id { browseAll() } else { browse(def: def) }
+        services = kept
+        unconfirmed = Set(kept.map { Self.serviceKey(name: $0.name, type: $0.type) })
+    }
+
+    private func dropUnconfirmed() {
+        guard !unconfirmed.isEmpty else { return }
+        services = Self.removing(unconfirmed, from: services)
+        unconfirmed = []
+    }
+
+    static func removing(_ keys: Set<String>, from services: [BonjourService]) -> [BonjourService] {
+        services.filter { !keys.contains(serviceKey(name: $0.name, type: $0.type)) }
     }
 
     // MARK: Resolve
@@ -539,6 +601,14 @@ struct BonjourView: View {
             model.browseAll()
         }
         .onChange(of: selectedService) { _, svc in model.resolve(svc?.id) }
+        // Tabs stay loaded while hidden, so browsing pauses with the tab
+        .onTabVisibilityChange(shown: {
+            model.resume()
+            // Look the selected service up again if it is still listed
+            if let svc = selectedService, model.services.contains(where: { $0.id == svc.id }) {
+                model.resolve(svc.id)
+            }
+        }, hidden: { model.pause() })
         .onDisappear { model.stop() }
     }
 

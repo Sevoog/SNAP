@@ -59,34 +59,26 @@ final class MenuBarMonitor: ObservableObject {
 
     private var timer: Timer?
     private var healthTimer: Timer?
-    private var lastRx: UInt64 = 0
-    private var lastTx: UInt64 = 0
-    private var lastTime = Date()
+    /// Main-thread only. Turns counter readings into rates and skips a
+    /// sample when the interface changes or its counters reset.
+    private var rates = InterfaceRateTracker()
     private var pathMonitor = NWPathMonitor()
     private let sampleQueue = DispatchQueue(label: "snap.menubar.sample", qos: .utility)
     private let healthQueue = DispatchQueue(label: "snap.menubar.health", qos: .utility)
     private var isSampling = false
 
     private init() {
-        // Seed initial byte counts synchronously so the first timer tick
-        // has valid prevRx/prevTx to delta against — avoids first sample being 0.
-        // Use en0 as default; detectPrimaryInterface runs async to refine it.
-        let initialIface = "en0"
-        let (seedRx, seedTx) = MenuBarMonitor.readBytes(iface: initialIface)
-        lastRx = seedRx
-        lastTx = seedTx
-        lastTime = Date()
-
-        // Detect the real active interface in background and re-seed if different
+        // Find the interface that carries the default route in the
+        // background and seed its counters, so the first tick has a
+        // reading to compare against.
         sampleQueue.async { [weak self] in
-            let iface = MenuBarMonitor.detectPrimaryInterface()
-            let (rx, tx) = MenuBarMonitor.readBytes(iface: iface)
+            let iface = RouteInfo.defaultInterface() ?? MenuBarMonitor.detectPrimaryInterface()
+            let counters = InterfaceCounters.bytes(iface)
+            let now = Date()
             DispatchQueue.main.async {
-                self?.activeInterface = iface
-                // Re-seed with correct interface so delta is valid from next tick
-                self?.lastRx = rx
-                self?.lastTx = tx
-                self?.lastTime = Date()
+                guard let self else { return }
+                self.activeInterface = iface
+                _ = self.rates.rate(interface: iface, counters: counters, at: now)
             }
         }
 
@@ -116,6 +108,9 @@ final class MenuBarMonitor: ObservableObject {
     }
 
     // MARK: Health probe
+
+    /// One router ping now, for the widgets' Refresh button.
+    func checkHealthNow() { pingHealth() }
 
     private func pingHealth() {
         guard isOnline else {
@@ -218,27 +213,24 @@ final class MenuBarMonitor: ObservableObject {
     private func sample() {
         guard !isSampling else { return }
         isSampling = true
-        let iface   = activeInterface
-        let prevRx  = lastRx
-        let prevTx  = lastTx
-        let prevTime = lastTime
+        let current = activeInterface
 
-        // Do the blocking netstat call off the main thread
+        // Read off the main thread. Follow the default route, so a dock,
+        // an Ethernet adapter or a switch from Wi-Fi is picked up. With no
+        // default route, keep watching the last interface.
         sampleQueue.async { [weak self] in
-            let (rx, tx) = MenuBarMonitor.readBytes(iface: iface)
+            let iface = RouteInfo.defaultInterface() ?? current
+            let counters = InterfaceCounters.bytes(iface)
             let now = Date()
-            let elapsed = now.timeIntervalSince(prevTime)
-            guard elapsed > 0 else {
-                DispatchQueue.main.async { self?.isSampling = false }
-                return
-            }
-            let rxDelta = rx >= prevRx ? rx - prevRx : 0
-            let txDelta = tx >= prevTx ? tx - prevTx : 0
-            let rxR = Double(rxDelta) / elapsed
-            let txR = Double(txDelta) / elapsed
 
             DispatchQueue.main.async {
                 guard let s = self else { return }
+                if s.activeInterface != iface { s.activeInterface = iface }
+                guard let r = s.rates.rate(interface: iface, counters: counters, at: now) else {
+                    s.isSampling = false
+                    return
+                }
+                let rxR = r.rx, txR = r.tx
                 s.rxRate = rxR
                 s.txRate = txR
                 s.rxStr  = MenuBarMonitor.formatRate(rxR)
@@ -249,56 +241,20 @@ final class MenuBarMonitor: ObservableObject {
                 s.rxHistory.append(rxR)
                 s.txHistory.removeFirst()
                 s.txHistory.append(txR)
-                s.lastRx = rx
-                s.lastTx = tx
-                s.lastTime = now
                 s.isSampling = false
             }
         }
     }
 
-    static func readBytes(iface: String) -> (UInt64, UInt64) {
-        // Use getifaddrs directly — same syscall macOS uses internally,
-        // no process spawning, no string parsing, no column alignment issues.
-        var ifaddr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifaddr) == 0 else { return (0, 0) }
-        defer { freeifaddrs(ifaddr) }
-
-        var ptr = ifaddr
-        while let ifa = ptr {
-            let name = String(cString: ifa.pointee.ifa_name)
-            // AF_LINK gives us the link-layer data struct with byte counters
-            if name == iface,
-               let sa = ifa.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_LINK),
-               let data = ifa.pointee.ifa_data {
-                let ifdata = data.assumingMemoryBound(to: if_data.self).pointee
-                return (UInt64(ifdata.ifi_ibytes), UInt64(ifdata.ifi_obytes))
-            }
-            ptr = ifa.pointee.ifa_next
-        }
-        return (0, 0)
-    }
-
-    // Detect the interface carrying the most traffic using getifaddrs
+    /// Fallback when there's no default route: the en* interface that has
+    /// moved the most traffic.
     static func detectPrimaryInterface() -> String {
-        var ifaddr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifaddr) == 0 else { return "en0" }
-        defer { freeifaddrs(ifaddr) }
-
         var best = "en0"
         var bestBytes: UInt64 = 0
-        var ptr = ifaddr
-        while let ifa = ptr {
-            let name = String(cString: ifa.pointee.ifa_name)
-            // Only consider en* interfaces (skip lo, utun, gif, stf, bridge)
-            if name.hasPrefix("en"),
-               let sa = ifa.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_LINK),
-               let data = ifa.pointee.ifa_data {
-                let ifdata = data.assumingMemoryBound(to: if_data.self).pointee
-                let total = UInt64(ifdata.ifi_ibytes) + UInt64(ifdata.ifi_obytes)
-                if total > bestBytes { bestBytes = total; best = name }
-            }
-            ptr = ifa.pointee.ifa_next
+        // Only consider en* interfaces (skip lo, utun, gif, stf, bridge)
+        for r in InterfaceCounters.readAll() where r.name.hasPrefix("en") {
+            let total = r.traffic.rxBytes &+ r.traffic.txBytes
+            if total > bestBytes { bestBytes = total; best = r.name }
         }
         return best
     }
@@ -322,7 +278,7 @@ struct WiFiInfo {
     var ssid: String = "—"
     var rssi: Int = 0
     var channel: Int = 0
-    var band: String = "—"
+    var band: String = ""
     var txRate: Double = 0
     var security: String = "—"
 
@@ -333,7 +289,7 @@ struct WiFiInfo {
         info.rssi = iface.rssiValue()
         if let ch = iface.wlanChannel() {
             info.channel = ch.channelNumber
-            info.band = ch.channelBand == .band2GHz ? "2.4 GHz" : ch.channelBand == .band5GHz ? "5 GHz" : "6 GHz"
+            info.band = WiFiDashText.bandName(ch.channelBand) ?? ""
         }
         info.txRate = iface.transmitRate()
         // Map security type to short label
@@ -346,6 +302,14 @@ struct WiFiInfo {
         default:                             info.security = "—"
         }
         return info
+    }
+
+    /// The Wi-Fi header's "ch 36 · 5 GHz", leaving out what CoreWLAN didn't report.
+    static func headerText(channel: Int, band: String) -> String? {
+        var parts: [String] = []
+        if channel > 0 { parts.append("ch \(channel)") }
+        if !band.isEmpty { parts.append(band) }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 }
 
@@ -362,12 +326,9 @@ struct NetworkDetail {
         // Gateway via SCDynamicStore (no `route` shell-out)
         if let gw = RouteInfo.defaultGateway() { d.gateway = gw }
 
-        // DNS from /etc/resolv.conf
-        if let resolv = try? String(contentsOfFile: "/etc/resolv.conf") {
-            d.dnsServers = resolv.components(separatedBy: "\n")
-                .filter { $0.hasPrefix("nameserver") }
-                .compactMap { $0.components(separatedBy: " ").last }
-        }
+        // DNS from SCDynamicStore, like the rest of SNAP. /etc/resolv.conf
+        // can disagree with it on VPN or split DNS.
+        d.dnsServers = DNSInfo.systemResolvers()
 
         // VPN tunnels (utun interfaces with assigned IPs)
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
@@ -390,6 +351,116 @@ struct NetworkDetail {
     }
 }
 
+// MARK: - Popover shown
+
+/// Calls `onShow` each time the popover's window becomes key, which happens
+/// every time the menu bar item is clicked open, and `onHide` when it stops
+/// being key or closes, which is when the popover goes away.
+private struct PopoverShownWatcher: NSViewRepresentable {
+    let onShow: () -> Void
+    var onHide: () -> Void = {}
+    func makeNSView(context: Context) -> WatcherView {
+        let v = WatcherView()
+        v.onShow = onShow
+        v.onHide = onHide
+        return v
+    }
+    func updateNSView(_ nsView: WatcherView, context: Context) {
+        nsView.onShow = onShow
+        nsView.onHide = onHide
+    }
+
+    final class WatcherView: NSView {
+        var onShow: (() -> Void)?
+        var onHide: (() -> Void)?
+        private var tokens: [NSObjectProtocol] = []
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            tokens.forEach { NotificationCenter.default.removeObserver($0) }
+            tokens = []
+            guard let window else { return }
+            let nc = NotificationCenter.default
+            tokens.append(nc.addObserver(
+                forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main
+            ) { [weak self] _ in self?.onShow?() })
+            for name in [NSWindow.didResignKeyNotification, NSWindow.willCloseNotification] {
+                tokens.append(nc.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                    self?.onHide?()
+                })
+            }
+        }
+        deinit { tokens.forEach { NotificationCenter.default.removeObserver($0) } }
+    }
+}
+
+// MARK: - Quick tools text
+
+/// The popover's Quick Ping and DNS lookup results, and when it refreshes.
+/// Pure, for tests.
+enum MenuBarQuick {
+    struct PingSummary: Equatable {
+        let text: String
+        /// Packet loss ping reported, 0 to 100; nil when it printed none.
+        let lossPct: Double?
+    }
+
+    /// "avg 12.3 ms · 33.3% loss" from `ping -c 3` output. It always said
+    /// "0% loss", even when only one reply came back.
+    static func pingSummary(_ out: String) -> PingSummary {
+        let loss = lossPercent(out)
+        if let r = out.range(of: "min/avg/max"),
+           let eq = out[r.upperBound...].range(of: "=") {
+            let parts = String(out[eq.upperBound...]).trimmingCharacters(in: .whitespaces)
+                .components(separatedBy: "/")
+            if parts.count >= 2 {
+                let avg = "avg \(parts[1].trimmingCharacters(in: .whitespaces)) ms"
+                guard let loss else { return PingSummary(text: avg, lossPct: nil) }
+                return PingSummary(text: "\(avg) · \(percentText(loss)) loss", lossPct: loss)
+            }
+        }
+        if loss == 100 { return PingSummary(text: "No response (100% loss)", lossPct: 100) }
+        return PingSummary(text: "Failed", lossPct: loss)
+    }
+
+    /// The number before "% packet loss" ("66.7" in "1 packets received, 66.7% packet loss").
+    static func lossPercent(_ out: String) -> Double? {
+        guard let r = out.range(of: "% packet loss") else { return nil }
+        let digits = out[..<r.lowerBound].reversed().prefix { $0.isNumber || $0 == "." }
+        return Double(String(digits.reversed()))
+    }
+
+    /// "0%", "33.3%".
+    static func percentText(_ pct: Double) -> String {
+        pct == pct.rounded() ? "\(Int(pct))%" : String(format: "%.1f%%", pct)
+    }
+
+    /// Up to three addresses from the system resolver, IPv4 first, one per line.
+    static func dnsText(host: String, addresses: [String], failure: DashLookup.Failure?) -> String {
+        var seen = Set<String>()
+        let unique = addresses.filter { seen.insert($0).inserted }
+        let v4 = unique.filter { !$0.contains(":") }
+        let ordered = v4 + unique.filter { $0.contains(":") }
+        guard !ordered.isEmpty else {
+            switch failure ?? .notFound {
+            case .offline:  return "Couldn't look up \(host). Check that this Mac is online, then try again."
+            case .notFound: return "Couldn't find \(host). Check the spelling."
+            }
+        }
+        let shown = ordered.count > 3 ? Array(ordered.prefix(2)) + ["and \(ordered.count - 2) more"]
+                                      : ordered
+        return shown.joined(separator: "\n")
+    }
+
+    /// Refresh when the popover opens, unless a refresh is running or one
+    /// just started (the first opening reports both onAppear and the window
+    /// becoming key).
+    static func shouldRefreshOnShow(lastRefresh: Date?, now: Date, isRefreshing: Bool) -> Bool {
+        if isRefreshing { return false }
+        guard let lastRefresh else { return true }
+        return now.timeIntervalSince(lastRefresh) >= 2
+    }
+}
+
 // MARK: - Main View
 
 struct MenuBarView: View {
@@ -402,8 +473,12 @@ struct MenuBarView: View {
     @State private var isRefreshing = false
     @State private var quickHost = ""
     @State private var pingResult = ""
+    @State private var pingLoss: Double?
+    @State private var lastRefresh: Date?
     @State private var dnsHost = ""
     @State private var dnsResult = ""
+    /// The latest quick DNS lookup; an older, slower one doesn't overwrite it
+    @State private var dnsRequest = 0
     @State private var wifiExpanded = true
     @State private var netExpanded = true
     @State private var vpnExpanded = true
@@ -462,7 +537,17 @@ struct MenuBarView: View {
         .frame(width: 300)
         .background(bg0)
         .background(AppearanceEnforcer(name: themeMgr.current.appearanceName))
-        .onAppear { refreshAll() }
+        .background(PopoverShownWatcher(onShow: { popoverShown() },
+                                        onHide: { FavoritesManager.shared.setPopoverShown(false) }))
+        .onAppear { popoverShown() }
+        .onDisappear { FavoritesManager.shared.setPopoverShown(false) }
+    }
+
+    /// Refreshes the popover, and lets favorites be pinged while it shows
+    /// (idle in the menu bar, they otherwise aren't).
+    private func popoverShown() {
+        refreshOnShow()
+        FavoritesManager.shared.setPopoverShown(true)
     }
 
     // MARK: - Header
@@ -583,7 +668,7 @@ struct MenuBarView: View {
                 label: "Wi-Fi",
                 badge: wifiInfo.ssid != "—" ? "Connected" : nil,
                 badgeColor: NS.green,
-                trailing: "ch \(wifiInfo.channel) · \(wifiInfo.band)",
+                trailing: WiFiInfo.headerText(channel: wifiInfo.channel, band: wifiInfo.band),
                 expanded: $wifiExpanded
             )
             if wifiExpanded {
@@ -782,7 +867,8 @@ struct MenuBarView: View {
                     if !pingResult.isEmpty {
                         Text(pingResult)
                             .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(accent(pingResult.contains("ms") ? NS.green : NS.red, on: bg0))
+                            .foregroundStyle(accent(!pingResult.contains("ms") ? NS.red
+                                                    : (pingLoss ?? 0) > 0 ? NS.amber : NS.green, on: bg0))
                     }
 
                     // DNS
@@ -954,45 +1040,47 @@ struct MenuBarView: View {
     private func quickPing() {
         guard !quickHost.isEmpty else { return }
         pingResult = "Pinging…"
+        pingLoss = nil
         Task {
             let out = await Shell.run("/sbin/ping", args: ["-c", "3", "-t", "5", quickHost])
+            let summary = MenuBarQuick.pingSummary(out)
             await MainActor.run {
-                if let r = out.range(of: "min/avg/max"),
-                   let eq = out[r.upperBound...].range(of: "=") {
-                    let nums = String(out[eq.upperBound...]).trimmingCharacters(in: .whitespaces)
-                    let parts = nums.components(separatedBy: "/")
-                    if parts.count >= 2 {
-                        pingResult = "avg \(parts[1].trimmingCharacters(in: .whitespaces)) ms · 0% loss"
-                        return
-                    }
-                }
-                pingResult = out.contains("100.0% packet loss") ? "No response (100% loss)" : "Failed"
+                pingResult = summary.text
+                pingLoss = summary.lossPct
             }
         }
     }
 
+    /// Looks the name up the way the Mac does (system resolver: hosts file,
+    /// VPN and split DNS, .local), like the Dashboard's DNS card. It used to
+    /// ask Cloudflare over HTTPS and list CNAME targets as addresses.
     private func quickDNS() {
-        guard !dnsHost.isEmpty else { return }
-        dnsResult = "Resolving…"
-        Task {
-            guard let url = URL(string: "https://1.1.1.1/dns-query?name=\(dnsHost)&type=A") else { return }
-            var req = URLRequest(url: url)
-            req.setValue("application/dns-json", forHTTPHeaderField: "Accept")
-            if let (data, _) = try? await URLSession.shared.data(for: req),
-               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let answers = json["Answer"] as? [[String: Any]] {
-                let ips = answers.compactMap { $0["data"] as? String }
-                await MainActor.run {
-                    dnsResult = ips.isEmpty ? "No A records found" : ips.prefix(3).joined(separator: "\n")
-                }
-            } else {
-                await MainActor.run { dnsResult = "Lookup failed" }
-            }
+        let host = dnsHost.trimmingCharacters(in: .whitespaces)
+        guard !host.isEmpty else { return }
+        dnsResult = "Looking up…"
+        dnsRequest += 1
+        let request = dnsRequest
+        DispatchQueue.global(qos: .userInitiated).async {
+            let found = DashLookup.resolve(host, family: AF_UNSPEC)
+            let failure = found.addresses.isEmpty
+                ? DashLookup.failure(code: found.code, offline: DashLookup.isOffline())
+                : nil
+            let text = MenuBarQuick.dnsText(host: host, addresses: found.addresses, failure: failure)
+            DispatchQueue.main.async { if request == dnsRequest { dnsResult = text } }
         }
+    }
+
+    /// Runs on every opening of the popover. The window can keep this view
+    /// between openings, so onAppear alone may fire only the first time.
+    private func refreshOnShow() {
+        guard MenuBarQuick.shouldRefreshOnShow(lastRefresh: lastRefresh, now: Date(),
+                                               isRefreshing: isRefreshing) else { return }
+        refreshAll()
     }
 
     private func refreshAll() {
         isRefreshing = true
+        lastRefresh = Date()
         wifiInfo = WiFiInfo.current()
         netDetail = NetworkDetail.current()
         loadLocalIPs()
@@ -1026,8 +1114,8 @@ struct MenuBarView: View {
     @MainActor
     private func fetchExternalIP() async {
         guard let url = URL(string: "https://api.ipify.org") else { return }
-        if let (data, _) = try? await URLSession.shared.data(from: url) {
-            externalIP = String(data: data, encoding: .utf8) ?? "Unavailable"
+        if let (data, response) = try? await URLSession.shared.data(from: url) {
+            externalIP = PublicIPReply.address(from: data, response: response) ?? "Unavailable"
         } else {
             externalIP = "Unavailable"
         }

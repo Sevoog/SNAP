@@ -186,6 +186,22 @@ struct DeviceIdentity: Hashable {
     var manufacturer: String?
     var role: DeviceRole = .unknown
     var signals: [IdentitySignal] = []
+    /// The name came from a web page title ("Login", "404 Not Found"). Any
+    /// real name (DNS, NetBIOS, Bonjour, UniFi) replaces it, whatever order
+    /// the signals arrive in.
+    private var nameFromPageTitle = false
+    /// The role is only NetBIOS's guess of a Windows PC. Any other signal
+    /// that names a role replaces it.
+    private var roleFromNetBIOS = false
+
+    /// True when a real name may be written: no name yet, or only a title.
+    private var canTakeName: Bool { displayName == nil || nameFromPageTitle }
+
+    private mutating func takeName(_ name: String) {
+        guard canTakeName, !name.isEmpty else { return }
+        displayName = name
+        nameFromPageTitle = false
+    }
 
     var bestLabel: String {
         if let n = displayName, !n.isEmpty { return n }
@@ -212,8 +228,8 @@ struct DeviceIdentity: Hashable {
             let svcRole = roleFromMDNSService(svc, model: model)
             promote(role: svcRole)
             if let m = model, self.model == nil { self.model = m }
-            if let f = friendly, displayName == nil { displayName = f }
-            if displayName == nil, let h = hostname?.cleanedHostname() { displayName = h }
+            if let f = friendly { takeName(f) }
+            if let h = hostname?.cleanedHostname() { takeName(h) }
             if manufacturer == nil { manufacturer = manufacturerFromMDNSModel(model) }
             // Hostname can also disambiguate role (e.g. UDM-Pro via _ssh._tcp)
             if let h = hostname?.cleanedHostname(),
@@ -229,17 +245,28 @@ struct DeviceIdentity: Hashable {
             if let m = model, self.model == nil { self.model = m }
             promote(role: roleFromServerBanner(server) ?? roleFromServerBanner(model))
             if manufacturer == nil, let s = server { manufacturer = manufacturerFromBanner(s) }
-        case let .netbios(name, isServer):
-            if displayName == nil { displayName = name }
-            promote(role: isServer ? .nas : .windowsPC)
+        case let .netbios(name, _):
+            takeName(name)
+            // Windows registers the file-server name (<20>) whenever file
+            // sharing runs, and so do Macs and Samba, so it doesn't mean NAS.
+            // A NetBIOS reply is only a weak hint of a Windows PC: it never
+            // replaces a role another signal gave, and any signal that names
+            // a role later replaces it.
+            if role == .unknown {
+                role = .windowsPC
+                roleFromNetBIOS = true
+            }
         case .reverseDNS(let h):
             let cleaned = h.cleanedHostname()
-            if displayName == nil { displayName = cleaned }
+            takeName(cleaned)
             if let r = roleFromHostname(cleaned) { promote(role: r) }
             if manufacturer == nil, let m = manufacturerFromHostname(cleaned) { manufacturer = m }
         case let .httpBanner(server, title):
             promote(role: roleFromServerBanner(server) ?? roleFromServerBanner(title))
-            if let t = title, displayName == nil { displayName = t }
+            if let t = title, displayName == nil {
+                displayName = t
+                nameFromPageTitle = true
+            }
             if manufacturer == nil, let s = server { manufacturer = manufacturerFromBanner(s) }
             if manufacturer == nil, let t = title { manufacturer = manufacturerFromBanner(t) }
         case let .oui(vendor, hintedRole):
@@ -251,23 +278,23 @@ struct DeviceIdentity: Hashable {
                 manufacturer = "Ubiquiti"
             }
             if let m = model, self.model == nil { self.model = m }
-            if let h = hostname?.cleanedHostname(), displayName == nil {
-                displayName = h
-            }
+            if let h = hostname?.cleanedHostname() { takeName(h) }
             // Derive role from model prefix (UDM/UXG → router, UAP/U6/U7 → AP,
-            // USW → switch which we represent as AP-class infra, UVC → camera).
+            // USW/US → switch, UVC → camera).
             if let m = model, let r = roleFromUBNTModel(m) {
                 self.role = r   // force — UBNT model is unambiguous
             } else if let h = hostname, let r = roleFromUBNTModel(h) {
                 self.role = r
-            } else if role == .unknown {
+            } else if role == .unknown || roleFromNetBIOS {
                 role = .accessPoint
             }
+            roleFromNetBIOS = false
         case .selfDetected:
             // Ground truth: this IS your Mac, regardless of any other signal.
             self.role = .mac
-            if displayName == nil {
-                displayName = (Host.current().localizedName ?? ProcessInfo.processInfo.hostName)
+            roleFromNetBIOS = false
+            if canTakeName {
+                takeName(Host.current().localizedName ?? LocalHostName.current())
             }
             if manufacturer == nil { manufacturer = "Apple" }
         case .gatewayDetected:
@@ -276,8 +303,9 @@ struct DeviceIdentity: Hashable {
             // a more specific gateway form (e.g. UBNT said UDM-Pro → still
             // a router; UniFi controller hosted on a separate box would have
             // its own gateway signal anyway).
-            if role == .unknown || role == .appleDevice || role == .accessPoint {
+            if role == .unknown || role == .appleDevice || role == .accessPoint || roleFromNetBIOS {
                 self.role = .router
+                roleFromNetBIOS = false
             }
         }
     }
@@ -287,8 +315,10 @@ struct DeviceIdentity: Hashable {
     /// more specific role.
     private mutating func promote(role candidate: DeviceRole?, allowOverride: Bool = true) {
         guard let candidate = candidate, candidate != .unknown else { return }
-        if role == .unknown || role == .appleDevice {
-            self.role = candidate; return
+        if role == .unknown || role == .appleDevice || roleFromNetBIOS {
+            self.role = candidate
+            roleFromNetBIOS = false
+            return
         }
         if allowOverride, isMoreSpecific(candidate, than: role) {
             self.role = candidate
@@ -370,8 +400,14 @@ private func roleFromServerBanner(_ banner: String?) -> DeviceRole? {
 
 private func roleFromHostname(_ host: String) -> DeviceRole? {
     let h = host.lowercased()
-    // UniFi prefixes — checked first because they're high-confidence
-    if let r = roleFromUBNTModel(h) { return r }
+    // Short or common words count only as a whole part of the name
+    // ("nas-2", "echo.lan"), never inside another word ("canasta", "honest").
+    let words = hostnameWords(h)
+    func word(_ base: String) -> Bool {
+        words.contains { $0 == base || ($0.hasPrefix(base) && $0.dropFirst(base.count).allSatisfy(\.isNumber)) }
+    }
+    // UniFi model names: checked first because they're high-confidence
+    if let r = roleFromUniFiHostname(h) { return r }
     if h.contains("pixel")    { return .androidPhone }
     if h.contains("iphone")   { return .iPhone }
     if h.contains("ipad")     { return .iPad }
@@ -379,15 +415,48 @@ private func roleFromHostname(_ host: String) -> DeviceRole? {
     if h.contains("appletv")  { return .appleTV }
     if h.contains("homepod")  { return .homePod }
     if h.contains("printer") || h.contains("hpprinter") { return .printer }
-    if h.contains("synology") || h.contains("qnap") || h.contains("nas") { return .nas }
-    if h.contains("chromecast") || h.contains("nest")   { return .chromecast }
+    if h.contains("synology") || h.contains("qnap") || h.contains("diskstation") || word("nas") { return .nas }
+    if h.contains("chromecast") || word("nest")   { return .chromecast }
     if h.contains("router") || h.contains("gateway") || h.contains("modem") { return .router }
     if h.contains("xbox")     { return .gameConsole }
-    if h.contains("ps5") || h.contains("ps4") || h.contains("playstation") { return .gameConsole }
-    if h.contains("switch")   { return .gameConsole }
-    if h.contains("kindle") || h.contains("firetv") || h.contains("echo")   { return .fireTV }
+    if word("ps5") || word("ps4") || h.contains("playstation") { return .gameConsole }
+    // "switch" alone is usually a network switch; only a Nintendo one is a console.
+    if h.contains("nintendo") { return .gameConsole }
+    if h.contains("kindle") || h.contains("firetv") || word("echo") { return .fireTV }
     if h.contains("raspberrypi") || h.contains("raspi") { return .raspberryPi }
     if h.contains("android")  { return .androidPhone }
+    return nil
+}
+
+/// The parts of a hostname between dots, dashes and underscores.
+private func hostnameWords(_ h: String) -> [Substring] {
+    h.split { !$0.isLetter && !$0.isNumber }
+}
+
+/// A UniFi role from a hostname, only when its first part looks like a
+/// UniFi model name ("USW-24-PoE", "UAP-AC-Pro", "US-8-60W", "UDM-Pro").
+/// Any hostname that merely starts with the same letters ("us-east-printer",
+/// "usgs-mirror") isn't UniFi gear.
+private func roleFromUniFiHostname(_ host: String) -> DeviceRole? {
+    let h = host.lowercased()
+    let label = h.split(separator: ".").first.map(String.init) ?? h
+    let parts = label.split(separator: "-").map(String.init)
+    guard let first = parts.first else { return nil }
+    let second = parts.count > 1 ? parts[1] : ""
+    switch first {
+    case "udm", "udr", "uxg", "usg", "ucg": return .router
+    case "uap", "u6", "u7":                 return .accessPoint
+    case "usw":                             return .networkSwitch
+    // "US-8-60W": the old UniFi switches. Only with a port count next.
+    case "us" where second.first?.isNumber == true: return .networkSwitch
+    case "uvc":                             return .ipCamera
+    case "uck":                             return .nas
+    case "uah":                             return .iot
+    default: break
+    }
+    if h.contains("unifi") || h.contains("ubiquiti") || h.contains("ubnt") {
+        return roleFromUBNTModel(h)
+    }
     return nil
 }
 
@@ -396,7 +465,7 @@ private func roleFromHostname(_ host: String) -> DeviceRole? {
 /// usually all we need:
 ///   UDM-*  / UDR-* / UXG-* / USG-* / UCG-* → security gateway / router
 ///   UAP-*  / U6-*  / U7-*                  → access point
-///   USW-*  / US-*                          → switch (we surface as AP-class)
+///   USW-*  / US-*                          → switch
 ///   UVC-*  / G3-*  / G4-*  / G5-*          → camera
 ///   UCK-*  / Cloud Key                     → NAS-class (controller)
 ///   UAH-*  / UA-Hub                        → IoT
@@ -409,7 +478,7 @@ private func roleFromUBNTModel(_ raw: String) -> DeviceRole? {
        s.hasPrefix("u7-")   || s.hasPrefix("uap-")  ||
        s.hasPrefix("u6 ")   || s.hasPrefix("u7 ")   { return .accessPoint }
     if s.hasPrefix("usw")   || s.hasPrefix("us-")   ||
-       s.hasPrefix("usw-")  || s.contains("unifi switch") { return .accessPoint }
+       s.hasPrefix("usw-")  || s.contains("unifi switch") { return .networkSwitch }
     if s.hasPrefix("uvc")   || s.hasPrefix("g3-")   ||
        s.hasPrefix("g4-")   || s.hasPrefix("g5-")   ||
        s.contains("protect") { return .ipCamera }
@@ -425,9 +494,7 @@ private func roleFromUBNTModel(_ raw: String) -> DeviceRole? {
 
 private func manufacturerFromHostname(_ host: String) -> String? {
     let h = host.lowercased()
-    if h.hasPrefix("udm") || h.hasPrefix("uap") || h.hasPrefix("usw") ||
-       h.hasPrefix("uxg") || h.hasPrefix("udr") || h.hasPrefix("uvc") ||
-       h.hasPrefix("uck") || h.hasPrefix("u6-") || h.hasPrefix("u7-") ||
+    if roleFromUniFiHostname(h) != nil ||
        h.contains("unifi") || h.contains("ubiquiti") {
         return "Ubiquiti"
     }

@@ -24,14 +24,65 @@ enum SessionReporter {
         let stamp = stamp()
         panel.nameFieldStringValue = "SNAP_Session_\(stamp).html"
         panel.canCreateDirectories = true
+        // Off every time the panel opens. The choice isn't remembered, so a
+        // report never includes these details unless asked for that save.
+        let includeIdentity = NSButton(checkboxWithTitle: includeIdentityTitle,
+                                       target: nil, action: nil)
+        includeIdentity.state = .off
+        includeIdentity.toolTip = "This Mac's name often includes your own name. Leave this off for reports you share."
+        panel.accessoryView = accessoryView(for: includeIdentity)
         panel.begin { resp in
             guard resp == .OK, let url = panel.url else { return }
-            Task {
-                let html = await build()
-                try? html.write(to: url, atomically: true, encoding: .utf8)
+            let options = Options(includeIdentity: includeIdentity.state == .on)
+            Task { @MainActor in
+                let html = await build(options: options)
+                do {
+                    try html.write(to: url, atomically: true, encoding: .utf8)
+                } catch {
+                    showSaveError(error, url: url)
+                    return
+                }
                 NSWorkspace.shared.open(url)
             }
         }
+    }
+
+    /// The checkbox in the save panel.
+    nonisolated static let includeIdentityTitle = "Include this Mac's name and public IP address"
+
+    /// What a row shows when its detail was left out of the report.
+    nonisolated static let notIncluded = "Not included"
+
+    /// Choices made in the save panel.
+    struct Options: Equatable {
+        /// Include this Mac's name and its public IP address. Off by default.
+        var includeIdentity = false
+    }
+
+    private static func accessoryView(for checkbox: NSButton) -> NSView {
+        checkbox.translatesAutoresizingMaskIntoConstraints = false
+        let container = NSView()
+        container.addSubview(checkbox)
+        NSLayoutConstraint.activate([
+            checkbox.leadingAnchor.constraint(greaterThanOrEqualTo: container.leadingAnchor, constant: 20),
+            checkbox.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -20),
+            checkbox.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            checkbox.topAnchor.constraint(equalTo: container.topAnchor, constant: 10),
+            checkbox.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -10),
+        ])
+        container.frame.size = container.fittingSize
+        return container
+    }
+
+    /// Says the save failed, instead of opening an older file with the same
+    /// name or nothing at all.
+    private static func showSaveError(_ error: Error, url: URL) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "The session report couldn't be saved."
+        alert.informativeText = "SNAP couldn't write \"\(url.lastPathComponent)\". \(error.localizedDescription) Try saving it to another folder."
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
     }
 
     private static func stamp() -> String {
@@ -42,27 +93,70 @@ enum SessionReporter {
 
     // MARK: Build
 
-    static func build() async -> String {
-        let provider = NetworkInfoProvider()
-        provider.refresh()
-        // Wait a tick for external IP fetch
-        try? await Task.sleep(nanoseconds: 600_000_000)
-        let interfaces = provider.interfaces
-        let externalIP = provider.externalIP
+    /// How long the report waits for the public IP before it says "Unavailable".
+    nonisolated static let publicIPTimeout: TimeInterval = 5
 
-        let gateway = await defaultGateway()
-        let dns = await systemDNS()
-        let alerts = AlertManager.shared.recentEvents
+    /// The details a report is made from, gathered before it's written.
+    struct Snapshot {
+        var date: Date
+        var hostName: String
+        /// nil when the lookup failed or timed out.
+        var publicIP: String?
+        var gateway: String?
+        var dns: [String]
+        var osVersion: String
+        var interfaces: [InterfaceInfo]
+        var alerts: [AlertEvent]
+    }
 
-        let host = ProcessInfo.processInfo.hostName
-        let os   = ProcessInfo.processInfo.operatingSystemVersionString
-        let now  = Date().formatted(date: .complete, time: .complete)
+    static func build(options: Options) async -> String {
+        render(await gather(options: options), options: options)
+    }
+
+    /// Reads the current network state. The public IP is only looked up
+    /// when the report will include it, so a report without it sends
+    /// nothing to api.ipify.org.
+    static func gather(options: Options) async -> Snapshot {
+        // Gathered off the main thread, together. The report waits for the
+        // public IP (up to `publicIPTimeout`) instead of a fixed pause.
+        async let interfacesResult = Task.detached(priority: .userInitiated) {
+            NetworkInfoProvider.getInterfaces().ifaces
+        }.value
+        async let publicIP: String? = options.includeIdentity
+            ? firstResult(within: publicIPTimeout) { await fetchPublicIP() }
+            : nil
+        let interfaces = await interfacesResult
+        let externalIP = await publicIP
+
+        return Snapshot(date: Date(),
+                        hostName: LocalHostName.current(),
+                        publicIP: externalIP,
+                        gateway: await defaultGateway(),
+                        dns: await systemDNS(),
+                        osVersion: ProcessInfo.processInfo.operatingSystemVersionString,
+                        interfaces: interfaces,
+                        alerts: AlertManager.shared.recentEvents)
+    }
+
+    /// Writes the HTML for `snap`. Without `includeIdentity`, this Mac's
+    /// name and public IP are replaced by "Not included".
+    nonisolated static func render(_ snap: Snapshot, options: Options) -> String {
+        let interfaces = snap.interfaces
+        let alerts = snap.alerts
+        let host = options.includeIdentity ? snap.hostName : notIncluded
+        let externalIP = options.includeIdentity ? (snap.publicIP ?? "Unavailable") : notIncluded
+        let gateway = snap.gateway
+        let dns = snap.dns
+        let os = snap.osVersion
+        let now = snap.date.formatted(date: .complete, time: .complete)
+        // The header line names the Mac only when the report includes it.
+        let meta = options.includeIdentity ? [now, host, os] : [now, os]
 
         var html = ""
         html.append(header)
 
         html.append("<header><h1>SNAP Session Report</h1>")
-        html.append("<p class='meta'>\(escape(now)) · \(escape(host)) · \(escape(os))</p></header>")
+        html.append("<p class='meta'>\(meta.map(escape).joined(separator: " · "))</p></header>")
 
         html.append(section(title: "Snapshot") {
             kvTable([
@@ -107,7 +201,7 @@ enum SessionReporter {
         })
 
         html.append(section(title: "Notes") {
-            "<textarea rows='8' placeholder='Add observations, repro steps, or context for this report. Notes are saved with the HTML when you print or save the page.'></textarea>"
+            "<textarea rows='8' placeholder='Add observations, repro steps, or context. Notes appear when you print this page. Most browsers don't keep typed notes when you save it, so copy them somewhere if you need them.'></textarea>"
         })
 
         html.append(footer)
@@ -116,11 +210,11 @@ enum SessionReporter {
 
     // MARK: HTML scaffolding
 
-    private static func section(title: String, _ body: () -> String) -> String {
+    nonisolated private static func section(title: String, _ body: () -> String) -> String {
         "<section><h2>\(escape(title))</h2>\(body())</section>"
     }
 
-    private static func kvTable(_ pairs: [(String, String)]) -> String {
+    nonisolated private static func kvTable(_ pairs: [(String, String)]) -> String {
         var s = "<table class='kv'>"
         for (k, v) in pairs {
             s += "<tr><th>\(escape(k))</th><td><code>\(escape(v))</code></td></tr>"
@@ -129,13 +223,40 @@ enum SessionReporter {
         return s
     }
 
-    private static func escape(_ s: String) -> String {
+    nonisolated private static func escape(_ s: String) -> String {
         s.replacingOccurrences(of: "&", with: "&amp;")
          .replacingOccurrences(of: "<", with: "&lt;")
          .replacingOccurrences(of: ">", with: "&gt;")
     }
 
     // MARK: System inspection
+
+    /// The public IPv4 address from api.ipify.org, or nil when the request
+    /// fails or the reply isn't an IP address.
+    nonisolated static func fetchPublicIP() async -> String? {
+        guard let url = URL(string: "https://api.ipify.org") else { return nil }
+        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData,
+                                 timeoutInterval: publicIPTimeout)
+        guard let (data, response) = try? await URLSession.shared.data(for: request)
+        else { return nil }
+        return PublicIPReply.address(from: data, response: response)
+    }
+
+    /// Runs `work` and returns its result, or nil if it takes longer than
+    /// `timeout` seconds. The slow work is cancelled.
+    nonisolated static func firstResult(within timeout: TimeInterval,
+                                        _ work: @escaping @Sendable () async -> String?) async -> String? {
+        await withTaskGroup(of: String?.self) { group in
+            group.addTask { await work() }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(max(0, timeout) * 1_000_000_000))
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+    }
 
     private static func defaultGateway() async -> String? {
         RouteInfo.defaultGateway()
@@ -149,7 +270,7 @@ enum SessionReporter {
 
     // MARK: Inline styles
 
-    private static let header = """
+    nonisolated private static let header = """
     <!doctype html>
     <html lang="en">
     <head>
@@ -205,7 +326,7 @@ enum SessionReporter {
     <body>
     """
 
-    private static let footer = """
+    nonisolated private static let footer = """
     <footer>SNAP — Sev's Network Analysis Platform · © 2025–2026 Sevag Bardakjian</footer>
     </body>
     </html>

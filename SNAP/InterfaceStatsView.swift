@@ -62,9 +62,23 @@ final class InterfaceStatsModel: ObservableObject {
 
     private var prevCounters: [String: (rx: UInt64, tx: UInt64)] = [:]
     private var timer: Timer?
+    /// Bumped by each refresh; only the latest one's result is shown.
+    private var refreshRequest = 0
 
+    /// Reads the interfaces off the main thread: getInterfaces() runs
+    /// `ifconfig -a`, which stalled the window on Refresh, Command-R and
+    /// returning to the tab.
     func refresh() {
-        let (ifaces, active) = NetworkInfoProvider.getInterfaces()
+        refreshRequest += 1
+        let request = refreshRequest
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let (ifaces, active) = NetworkInfoProvider.getInterfaces()
+            await self?.apply(ifaces, active: active, request: request)
+        }
+    }
+
+    private func apply(_ ifaces: [InterfaceInfo], active: String?, request: Int) {
+        guard request == refreshRequest else { return }
         infos = ifaces
         activeRoute = active
         lastRefresh = Date()
@@ -99,22 +113,31 @@ final class InterfaceStatsModel: ObservableObject {
             guard let t = s.traffic else { continue }
             let rxDelta: Double
             let txDelta: Double
+            var resetSeen = false
             if let p = prevCounters[s.name] {
-                rxDelta = Double(t.rxBytes &- p.rx)
-                txDelta = Double(t.txBytes &- p.tx)
+                // A counter that went backwards was reset: skip this sample
+                // rather than show a huge rate.
+                if let rx = InterfaceCounters.delta(p.rx, t.rxBytes),
+                   let tx = InterfaceCounters.delta(p.tx, t.txBytes) {
+                    rxDelta = Double(rx); txDelta = Double(tx)
+                } else {
+                    rxDelta = 0; txDelta = 0; resetSeen = true
+                }
             } else {
                 rxDelta = 0; txDelta = 0
             }
             prevCounters[s.name] = (t.rxBytes, t.txBytes)
 
-            var live = liveByName[s.name] ?? LiveData()
-            live.rxBps = rxDelta
-            live.txBps = txDelta
-            live.rxHistory.append(rxDelta)
-            live.txHistory.append(txDelta)
-            if live.rxHistory.count > 60 { live.rxHistory.removeFirst() }
-            if live.txHistory.count > 60 { live.txHistory.removeFirst() }
-            liveByName[s.name] = live
+            if !resetSeen {
+                var live = liveByName[s.name] ?? LiveData()
+                live.rxBps = rxDelta
+                live.txBps = txDelta
+                live.rxHistory.append(rxDelta)
+                live.txHistory.append(txDelta)
+                if live.rxHistory.count > 60 { live.rxHistory.removeFirst() }
+                if live.txHistory.count > 60 { live.txHistory.removeFirst() }
+                liveByName[s.name] = live
+            }
 
             // Keep cumulative counters fresh on InterfaceInfo so totals update
             if let idx = infos.firstIndex(where: { $0.name == s.name }) {
@@ -154,6 +177,9 @@ extension InterfaceInfo {
     var txPackets:    UInt64 { traffic?.txPackets ?? 0 }
     var rxErrorCount: UInt32 { traffic?.rxErrors ?? 0 }
     var txErrorCount: UInt32 { traffic?.txErrors ?? 0 }
+    /// RX plus TX errors, added in 64 bits: two UInt32 counts could
+    /// overflow a UInt32 sum, which traps.
+    var totalErrorCount: UInt64 { UInt64(rxErrorCount) + UInt64(txErrorCount) }
     var mtuSortable:  Int    { mtu ?? 0 }
     var ipv4Count:    Int    { ipv4Bindings.count }
 }
@@ -418,7 +444,7 @@ struct InterfaceStatsView: View {
             .width(95)
 
             TableColumn("Errors") { iface in
-                let total = iface.rxErrorCount + iface.txErrorCount
+                let total = iface.totalErrorCount
                 Text(total == 0 ? "—" : "\(total)")
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(total == 0 ? NS.text3 : NS.red)

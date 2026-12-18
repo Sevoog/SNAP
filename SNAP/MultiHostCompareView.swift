@@ -28,8 +28,16 @@ struct HostCompareResult: Identifiable , Hashable {
     var stopped = false
 }
 
+/// One row of the host list. Rows are identified by `id`, not by position,
+/// so deleting a row can't leave a text field writing to the wrong row or
+/// past the end of the list.
+struct MultiHostEntry: Identifiable, Equatable {
+    let id = UUID()
+    var text: String
+}
+
 struct MultiHostCompareView: View {
-    @State private var hosts: [String] = ["google.com", "cloudflare.com", ""]
+    @State private var hosts: [MultiHostEntry] = ["google.com", "cloudflare.com", ""].map { MultiHostEntry(text: $0) }
     @State private var results: [HostCompareResult] = []
     @State private var isRunning = false
     @State private var pingCount = "5"
@@ -55,9 +63,9 @@ struct MultiHostCompareView: View {
                 if !results.isEmpty {
                     ToolActionBar("Multi-Host",
                                   text: { "host\tping_avg\tping_loss\tdns\thttp\thttp_ms\topen_ports\tproblem\n" + results.map { r in
-                                      "\(r.host)\t\(r.pingAvg.map { String(format: "%.1f", $0) } ?? "—")\t\(r.pingLoss.map { String(format: "%.0f%%", $0) } ?? "—")\t\(r.dnsResolved ?? "—")\t\(r.httpStatus.map(String.init) ?? "—")\t\(r.httpMs.map { String(format: "%.0f", $0) } ?? "—")\t\(Self.portSummary(r.portOpen) ?? "")\t\(r.error ?? "")" }.joined(separator: "\n") },
+                                      "\(r.host)\t\(r.pingAvg.map { String(format: "%.1f", $0) } ?? "—")\t\(r.pingLoss.map { String(format: "%.0f%%", $0) } ?? "—")\t\(r.dnsResolved ?? "—")\t\(r.httpStatus.map(String.init) ?? "—")\t\(r.httpMs.map { String(format: "%.0f", $0) } ?? "—")\t\(Self.portSummary(r.portOpen) ?? "")\t\(Self.problemText(r))" }.joined(separator: "\n") },
                                   csv: { "host,ping_avg_ms,ping_min_ms,ping_max_ms,ping_loss_pct,dns,http_status,http_ms,open_ports,not_open_ports,problem\n" + results.map { r in
-                                      "\(csvEscape(r.host)),\(r.pingAvg.map { String(format: "%.2f", $0) } ?? ""),\(r.pingMin.map { String(format: "%.2f", $0) } ?? ""),\(r.pingMax.map { String(format: "%.2f", $0) } ?? ""),\(r.pingLoss.map { String(format: "%.0f", $0) } ?? ""),\(r.dnsResolved ?? ""),\(r.httpStatus.map(String.init) ?? ""),\(r.httpMs.map { String(format: "%.0f", $0) } ?? ""),\(Self.ports(r.portOpen, open: true)),\(Self.ports(r.portOpen, open: false)),\(csvEscape(r.error ?? ""))" }.joined(separator: "\n") })
+                                      "\(csvEscape(r.host)),\(r.pingAvg.map { String(format: "%.2f", $0) } ?? ""),\(r.pingMin.map { String(format: "%.2f", $0) } ?? ""),\(r.pingMax.map { String(format: "%.2f", $0) } ?? ""),\(r.pingLoss.map { String(format: "%.0f", $0) } ?? ""),\(r.dnsResolved ?? ""),\(r.httpStatus.map(String.init) ?? ""),\(r.httpMs.map { String(format: "%.0f", $0) } ?? ""),\(Self.ports(r.portOpen, open: true)),\(Self.ports(r.portOpen, open: false)),\(csvEscape(Self.problemText(r)))" }.joined(separator: "\n") })
                 }
                 if isRunning {
                     Button("Stop") { stopCompare() }
@@ -92,14 +100,14 @@ struct MultiHostCompareView: View {
                     Text("Hosts to Compare")
                         .font(.headline).padding(10)
                     List {
-                        ForEach(hosts.indices, id: \.self) { i in
+                        ForEach(hosts) { entry in
                             HStack {
-                                TextField("Hostname or IP", text: $hosts[i])
+                                TextField("Hostname or IP", text: hostBinding(entry.id))
                                     .textFieldStyle(.roundedBorder)
                                     .onSubmit(submitCompare)
                                 if hosts.count > 1 {
                                     Button {
-                                        hosts.remove(at: i)
+                                        Self.removeHost(entry.id, from: &hosts)
                                     } label: {
                                         Image(systemName: "minus.circle.fill")
                                             .foregroundStyle(.red)
@@ -109,7 +117,7 @@ struct MultiHostCompareView: View {
                             }
                         }
                         Button {
-                            hosts.append("")
+                            hosts.append(MultiHostEntry(text: ""))
                         } label: {
                             Label("Add Host", systemImage: "plus")
                         }
@@ -272,13 +280,30 @@ struct MultiHostCompareView: View {
         if !isRunning { startCompare() }
     }
 
+    /// Looks the row up by its id on every read and write. A text field that
+    /// commits its text after its row was deleted (it had focus when you
+    /// clicked the minus button) changes nothing instead of crashing.
+    private func hostBinding(_ id: UUID) -> Binding<String> {
+        Binding(get: { hosts.first(where: { $0.id == id })?.text ?? "" },
+                set: { Self.setHost($0, for: id, in: &hosts) })
+    }
+
+    static func setHost(_ text: String, for id: UUID, in hosts: inout [MultiHostEntry]) {
+        guard let i = hosts.firstIndex(where: { $0.id == id }) else { return }
+        hosts[i].text = text
+    }
+
+    static func removeHost(_ id: UUID, from hosts: inout [MultiHostEntry]) {
+        hosts.removeAll { $0.id == id }
+    }
+
     private func startCompare() {
         guard !isRunning else { return }
         errorMessage = nil
         // Results are matched back by host, so a host listed twice would
         // leave its second row spinning: compare each host once
         var seenHosts = Set<String>()
-        let validHosts = hosts.map { $0.trimmingCharacters(in: .whitespaces) }
+        let validHosts = hosts.map { $0.text.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty && seenHosts.insert($0.lowercased()).inserted }
         // Blank hosts used to leave the tool spinning forever: with no hosts
         // the group never reports a finished one
@@ -319,6 +344,12 @@ struct MultiHostCompareView: View {
                 }
             }
         }
+    }
+
+    /// The "problem" cell in Copy and CSV: "Stopped" for a host Stop cut
+    /// short (as the table shows), else its error, else empty.
+    static func problemText(_ r: HostCompareResult) -> String {
+        r.stopped ? "Stopped" : (r.error ?? "")
     }
 
     /// Ends the run: pings are terminated, and hosts still being checked

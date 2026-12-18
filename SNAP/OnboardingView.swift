@@ -17,13 +17,21 @@ import AppKit
 
 final class OnboardingManager: ObservableObject {
     static let shared = OnboardingManager()
-    private let key = "com.sevagbardakjian.snap.didOnboard.v1"
+    static let key = "com.sevagbardakjian.snap.didOnboard.v1"
+    private let defaults: UserDefaults
 
     @Published var isPresented = false
 
-    private init() {
+    /// Whether the Quick Tour had already been seen when SNAP started. False
+    /// on a first install, and it stays false after the tour closes, so the
+    /// launch prompts can tell a new install from an update.
+    let onboardedBeforeLaunch: Bool
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        onboardedBeforeLaunch = defaults.bool(forKey: Self.key)
         // Open automatically on first launch only.
-        if !UserDefaults.standard.bool(forKey: key) {
+        if !onboardedBeforeLaunch {
             DispatchQueue.main.async { self.isPresented = true }
         }
     }
@@ -31,10 +39,10 @@ final class OnboardingManager: ObservableObject {
     func show() { isPresented = true }
 
     /// True once the Quick Tour has been seen (or skipped).
-    var hasOnboarded: Bool { UserDefaults.standard.bool(forKey: key) }
+    var hasOnboarded: Bool { defaults.bool(forKey: Self.key) }
 
     func markSeen() {
-        UserDefaults.standard.set(true, forKey: key)
+        defaults.set(true, forKey: Self.key)
         isPresented = false
     }
 }
@@ -149,7 +157,7 @@ struct OnboardingView: View {
         case 5:
             slideCopy(eyebrow: "Pro Tips",
                       title: "You're set. A few shortcuts worth knowing.",
-                      body: "SNAP rewards keyboard. Session reports capture interfaces, gateway, DNS, recent alerts, and external IP in one HTML file you can attach to a ticket.")
+                      body: "SNAP rewards keyboard. Session reports capture interfaces, gateway, DNS, and recent alerts in one HTML file you can attach to a ticket.")
 
         default: EmptyView()
         }

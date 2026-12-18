@@ -290,10 +290,13 @@ final class Fixes1510MonitorTests: XCTestCase {
     func testHSRPv2GroupStateIsParsed() {
         var tlv = [UInt8](repeating: 0, count: 42)
         tlv[0] = 0x01; tlv[1] = 40       // Group State TLV, 40 bytes
+        tlv[2] = 2; tlv[3] = 0           // version 2, Hello
         tlv[4] = 16                      // Active
+        tlv[5] = 4                       // IPv4
         tlv[6] = 0; tlv[7] = 10          // group 10
-        tlv[11] = 110                    // priority
-        tlv[16] = 10; tlv[17] = 0; tlv[18] = 0; tlv[19] = 1
+        tlv[8...13] = [0x00, 0x00, 0x5e, 0x00, 0x53, 0x01]   // identifier (sender MAC)
+        tlv[14...17] = [0, 0, 0, 110]    // priority 110
+        tlv[26] = 10; tlv[27] = 0; tlv[28] = 0; tlv[29] = 1  // virtual IP
         let sp = parseHSRPv2(Data(tlv), "10.0.0.2")
         XCTAssertEqual(sp?.group, 10)
         XCTAssertEqual(sp?.priority, 110)
@@ -355,10 +358,12 @@ final class Fixes1510MonitorTests: XCTestCase {
     private func glbpPacket(group: UInt16, hello: Bool) -> Data {
         var b: [UInt8] = [1, 0, UInt8(group >> 8), UInt8(group & 0xff), 0, 0, 1, 2, 3, 4, 5, 6]
         if hello {
-            // type 1, length 20: ... state at +6 (32 = Active), priority at +7, VIP in the last 4
-            var tlv = [UInt8](repeating: 0, count: 20)
-            tlv[0] = 1; tlv[1] = 20; tlv[6] = 32; tlv[7] = 150
-            tlv[16] = 192; tlv[17] = 0; tlv[18] = 2; tlv[19] = 1
+            // type 1, length 28: VG state at +3 (32 = Active), priority at +5,
+            // address type 1 and length 4 at +22, VIP at +24
+            var tlv = [UInt8](repeating: 0, count: 28)
+            tlv[0] = 1; tlv[1] = 28; tlv[3] = 32; tlv[5] = 150
+            tlv[22] = 1; tlv[23] = 4
+            tlv[24] = 192; tlv[25] = 0; tlv[26] = 2; tlv[27] = 1
             b += tlv
         } else {
             b += [2, 4, 0, 0]   // a Request/Response TLV
@@ -602,6 +607,13 @@ final class Fixes1510MonitorTests: XCTestCase {
         return list.split(separator: "\n").filter { $0.contains("com.sevagbardakjian.snap.list.") }.count
     }
 
+    /// Whether this test's own job is still loaded. Other test runs on the
+    /// same Mac can have jobs of their own, so count only ours.
+    private func jobStillLoaded(_ id: String) async -> Bool {
+        let list = await Shell.run("/bin/launchctl", args: ["list"])
+        return list.contains("com.sevagbardakjian.snap.list.\(id)")
+    }
+
     func testLaunchdRunsOnlyTheListedCommands() async {
         let none = await Shell.runViaLaunchd("/bin/echo", args: ["hi"])
         XCTAssertNil(none)
@@ -610,20 +622,22 @@ final class Fixes1510MonitorTests: XCTestCase {
 
     func testLaunchdGetsTheARPTableAndCleansUp() async throws {
         guard RouteInfo.defaultGateway() != nil else { throw XCTSkip("not on a network") }
-        let out = await Shell.runViaLaunchd("/usr/sbin/arp", args: ["-an"])
+        let job = "test-\(UUID().uuidString)"
+        let out = await Shell.runViaLaunchd("/usr/sbin/arp", args: ["-an"], jobID: job)
         XCTAssertNotNil(out)
         XCTAssertFalse(WithheldLists.arpIsEmpty(out ?? ""))   // at least the router
-        let leftovers = await leftoverJobs()
-        XCTAssertEqual(leftovers, 0)
+        let stillLoaded = await jobStillLoaded(job)
+        XCTAssertFalse(stillLoaded)
         let merged = await WithheldLists.arp(["-an"])
         XCTAssertFalse(WithheldLists.arpIsEmpty(merged))
     }
 
     func testLaunchdGetsTheConnectionList() async throws {
-        let maybe = await Shell.runViaLaunchd("/usr/sbin/netstat", args: ["-anv", "-p", "tcp"])
+        let job = "test-\(UUID().uuidString)"
+        let maybe = await Shell.runViaLaunchd("/usr/sbin/netstat", args: ["-anv", "-p", "tcp"], jobID: job)
         let out = try XCTUnwrap(maybe)
         XCTAssertFalse(ConnectionTableModel.parseNetstat(out).isEmpty)
-        let leftovers = await leftoverJobs()
-        XCTAssertEqual(leftovers, 0)
+        let stillLoaded = await jobStillLoaded(job)
+        XCTAssertFalse(stillLoaded)
     }
 }

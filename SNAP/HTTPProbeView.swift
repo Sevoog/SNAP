@@ -30,6 +30,15 @@ struct HTTPProbeView: View {
     @State private var redirectChain: [String] = []
     /// Follow Redirects as it was when the request was sent
     @State private var redirectsFollowed = true
+    /// The method and URL the shown response came from (the fields may have
+    /// been edited since), for the Copy and Export header
+    @State private var probedMethod = ""
+    @State private var probedURL = ""
+    /// The request in flight, so Stop can cancel it
+    @State private var currentTask: URLSessionDataTask?
+    /// Identifies the current request; Stop and a new Send change it, so an
+    /// older request's answer is dropped
+    @State private var runID = UUID()
 
     let methods = ["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH"]
 
@@ -63,7 +72,7 @@ struct HTTPProbeView: View {
 
                 if statusCode != 0 {
                     ToolActionBar("HTTP-Probe", text: {
-                        var s = "\(method) \(trimmedURL)\nStatus: \(statusCode) · \(String(format: "%.0f ms", responseTime * 1000))\n"
+                        var s = "\(probedMethod) \(probedURL)\nStatus: \(statusCode) · \(String(format: "%.0f ms", responseTime * 1000))\n"
                         if !redirectChain.isEmpty { s += "Redirects:\n" + redirectChain.map { "  → \($0)" }.joined(separator: "\n") + "\n" }
                         s += "\nResponse headers:\n" + responseHeaders.map { "\($0.key): \($0.value)" }.joined(separator: "\n")
                         s += "\n\nBody:\n" + responseBody
@@ -72,6 +81,7 @@ struct HTTPProbeView: View {
                 }
                 if isRunning {
                     ProgressView().controlSize(.small)
+                    Button("Stop") { stopProbe() }
                 } else {
                     Button("Send") { probe() }
                         .buttonStyle(.borderedProminent)
@@ -94,7 +104,7 @@ struct HTTPProbeView: View {
                     }
                     .padding(10)
 
-                    if method == "POST" || method == "PUT" || method == "PATCH" {
+                    if Self.methodSendsBody(method) {
                         GroupBox("Request Body") {
                             TextEditor(text: $requestBody)
                                 .font(.system(size: 11, design: .monospaced))
@@ -185,7 +195,7 @@ struct HTTPProbeView: View {
             }
         }
         .tabNavigationTitle(.http)
-        .consumeHandoff(for: .http) { url = $0 }
+        .consumeHandoff(for: .http) { url = Self.handoffURL($0) }
     }
 
     /// The URL without surrounding spaces or line breaks.
@@ -201,7 +211,11 @@ struct HTTPProbeView: View {
         error = ""
         redirectChain = []
         redirectsFollowed = followRedirects
+        probedMethod = method
+        probedURL = v
         isRunning = true
+        let run = UUID()
+        runID = run
 
         guard let reqURL = URL(string: v) else {
             error = "Invalid URL"
@@ -221,19 +235,21 @@ struct HTTPProbeView: View {
             }
         }
 
-        if !requestBody.isEmpty, let bodyData = requestBody.data(using: .utf8) {
+        // Only methods that show the Body box send it: a body typed while
+        // the method was POST used to go out with GET, HEAD and DELETE too
+        if Self.methodSendsBody(method), !requestBody.isEmpty, let bodyData = requestBody.data(using: .utf8) {
             request.httpBody = bodyData
         }
 
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 30
-        let session = URLSession(configuration: config, delegate: RedirectDelegate(chain: { url in
-            DispatchQueue.main.async { self.redirectChain.append(url) }
-        }, follow: followRedirects), delegateQueue: nil)
-
         let start = Date()
-        session.dataTask(with: request) { data, response, err in
+        let delegate = HTTPProbeDelegate(chain: { url in
             DispatchQueue.main.async {
+                guard self.runID == run else { return }
+                self.redirectChain.append(url)
+            }
+        }, follow: followRedirects, byteLimit: Self.bodyByteLimit) { data, response, err, cutOff in
+            DispatchQueue.main.async {
+                guard self.runID == run else { return }
                 self.responseTime = Date().timeIntervalSince(start)
                 if let e = err {
                     self.error = e.localizedDescription
@@ -242,14 +258,80 @@ struct HTTPProbeView: View {
                     self.responseHeaders = httpResp.allHeaderFields.compactMap { (k, v) in
                         HTTPHeader(key: "\(k)", value: "\(v)")
                     }.sorted { $0.key < $1.key }
-                    if let d = data {
-                        let preview = String(data: d, encoding: .utf8) ?? String(data: d, encoding: .isoLatin1) ?? ""
-                        self.responseBody = String(preview.prefix(10000))
-                    }
+                    self.responseBody = Self.bodyPreview(data, cutOff: cutOff)
                 }
                 self.isRunning = false
+                self.currentTask = nil
             }
-        }.resume()
+        }
+        let session = URLSession(configuration: Self.probeSessionConfiguration(), delegate: delegate, delegateQueue: nil)
+        let task = session.dataTask(with: request)
+        currentTask = task
+        task.resume()
+        // Throwaway session: released once this probe's request finishes
+        session.finishTasksAndInvalidate()
+    }
+
+    /// Cancels the request in flight. Its answer, if one still arrives, is dropped.
+    private func stopProbe() {
+        runID = UUID()
+        currentTask?.cancel()
+        currentTask = nil
+        isRunning = false
+        error = "Stopped."
+    }
+
+    /// Only these methods show the Body box, so only they send a body.
+    static func methodSendsBody(_ method: String) -> Bool {
+        ["POST", "PUT", "PATCH"].contains(method)
+    }
+
+    /// A value handed over from elsewhere in SNAP (like "http example.com"
+    /// in the command palette) is often a bare host. Without a scheme the
+    /// request fails with "unsupported URL", so add https://.
+    static func handoffURL(_ value: String) -> String {
+        let v = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !v.isEmpty, !v.contains("://") else { return v }
+        return "https://" + v
+    }
+
+    /// Only the first 10,000 characters of a body are shown, so the download
+    /// stops after this many bytes instead of keeping the whole response in
+    /// memory. Enough for 10,000 characters even if each takes 4 bytes.
+    static let bodyByteLimit = 40_000
+    static let bodyCharacterLimit = 10_000
+
+    /// The body text to show. A body cut off at the byte limit can end partway
+    /// through a character; those last bytes are dropped rather than making
+    /// the whole body fail to read as UTF-8.
+    static func bodyPreview(_ data: Data, cutOff: Bool) -> String {
+        var text = String(data: data, encoding: .utf8)
+        if text == nil && cutOff {
+            for drop in 1...3 where data.count > drop {
+                if let t = String(data: data.dropLast(drop), encoding: .utf8) { text = t; break }
+            }
+        }
+        let preview = text ?? String(data: data, encoding: .isoLatin1) ?? ""
+        return String(preview.prefix(bodyCharacterLimit))
+    }
+
+    /// Every probe goes to the server: no cached responses, and no cookies
+    /// sent or kept, so one probe can't change the next one's answer and
+    /// HTTP Probe shares nothing with SNAP's other web requests. Cookies
+    /// you add yourself in Headers are still sent.
+    static func probeSessionConfiguration() -> URLSessionConfiguration {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 30
+        // The request limit above only counts idle time, so a server that
+        // trickles bytes could keep a probe going for ever. This caps the
+        // whole request, redirects included.
+        config.timeoutIntervalForResource = 60
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        return config
     }
 }
 
@@ -265,5 +347,50 @@ class RedirectDelegate: NSObject, URLSessionTaskDelegate {
                     completionHandler: @escaping (URLRequest?) -> Void) {
         if let url = request.url?.absoluteString { chain(url) }
         completionHandler(follow ? request : nil)
+    }
+}
+
+/// HTTP Probe's session delegate: follows (or stops at) redirects like
+/// RedirectDelegate, and keeps only the first `byteLimit` bytes of the body,
+/// cancelling the download once it has them. `done` is called once, with
+/// `cutOff` true when the body was longer than the limit.
+final class HTTPProbeDelegate: RedirectDelegate, URLSessionDataDelegate {
+    let byteLimit: Int
+    let done: (Data, URLResponse?, Error?, Bool) -> Void
+    // Touched only on the session's serial delegate queue
+    private var received = Data()
+    private var response: URLResponse?
+    private var cutOff = false
+
+    init(chain: @escaping (String) -> Void, follow: Bool, byteLimit: Int,
+         done: @escaping (Data, URLResponse?, Error?, Bool) -> Void) {
+        self.byteLimit = byteLimit
+        self.done = done
+        super.init(chain: chain, follow: follow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        self.response = response
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard !cutOff else { return }
+        let room = byteLimit - received.count
+        if data.count < room {
+            received.append(data)
+        } else {
+            received.append(data.prefix(room))
+            cutOff = true
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        // The cancel above is ours, not a failure
+        let err = cutOff ? nil : error
+        done(received, response ?? task.response, err, cutOff)
     }
 }

@@ -16,7 +16,10 @@
 //   • 7 days     → 30-minute buckets
 //
 // Storage: ~/Library/Application Support/SNAP/bandwidth.sqlite
-// Retention: 30 days, pruned on init.
+// Retention: 7, 30 (the default) or 90 days, chosen in Settings > History &
+// Data. Older rows are deleted when the store opens, when the choice changes,
+// and about once an hour while the monitor writes. The freed space goes back
+// to the disk (incremental vacuum), so the file shrinks after a prune.
 
 import Foundation
 import SQLite3
@@ -77,26 +80,84 @@ enum HistoryRange: String, CaseIterable, Identifiable {
 
 // MARK: - Store
 
+/// How long bandwidth history is kept. Chosen in Settings > History & Data.
+enum BandwidthRetention: Int, CaseIterable, Identifiable {
+    case week = 7
+    case month = 30
+    case quarter = 90
+
+    static let key = "com.sevagbardakjian.snap.bandwidth.retentionDays"
+    /// The fixed value before 1.6.0.
+    static let standard: BandwidthRetention = .month
+
+    var id: Int { rawValue }
+    var days: Int { rawValue }
+    var seconds: TimeInterval { TimeInterval(rawValue) * 86_400 }
+    var label: String { "\(rawValue) days" }
+
+    /// The saved choice, or 30 days when there's none (or it isn't one of the choices).
+    static func current(_ defaults: UserDefaults = .standard) -> BandwidthRetention {
+        BandwidthRetention(rawValue: defaults.integer(forKey: key)) ?? standard
+    }
+
+    static func save(_ choice: BandwidthRetention, _ defaults: UserDefaults = .standard) {
+        defaults.set(choice.rawValue, forKey: key)
+    }
+}
+
 final class BandwidthHistoryStore {
-    static let shared = BandwidthHistoryStore()
+    /// The test host keeps its history in memory, so tests never touch the real file.
+    static let shared = BandwidthHistoryStore(file: AppInfo.isRunningTests ? nil : defaultFile,
+                                              retention: .current())
+
+    /// `shared`, unless its file doesn't exist yet: then nil, so Settings can
+    /// show and clear history without creating an empty database.
+    static var existingShared: BandwidthHistoryStore? {
+        if AppInfo.isRunningTests { return shared }
+        return FileManager.default.fileExists(atPath: defaultFile.path) ? shared : nil
+    }
+
+    static var defaultFile: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        return appSupport.appendingPathComponent("SNAP", isDirectory: true)
+            .appendingPathComponent("bandwidth.sqlite")
+    }
 
     private var db: OpaquePointer?
     private let queue = DispatchQueue(label: "snap.bandwidth.history", qos: .utility)
-    private let dateFile: URL
+    /// nil: an in-memory database.
+    let file: URL?
 
-    private init() {
-        let fm = FileManager.default
-        let appSupport = (try? fm.url(for: .applicationSupportDirectory,
-                                      in: .userDomainMask,
-                                      appropriateFor: nil,
-                                      create: true)) ?? URL(fileURLWithPath: NSTemporaryDirectory())
-        let dir = appSupport.appendingPathComponent("SNAP", isDirectory: true)
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        dateFile = dir.appendingPathComponent("bandwidth.sqlite")
+    /// How long rows are kept. Set by `applyRetention`; read on `queue`.
+    private var retention: BandwidthRetention
+    /// When old rows were last deleted. Read and written on `queue`.
+    private var lastPrune = Date.distantPast
+    /// While the monitor writes (one row a second), old rows are deleted
+    /// this often. Before 1.6.0 they were deleted only at launch.
+    static let pruneInterval: TimeInterval = 3_600
+    /// How long a write waits for another copy of SNAP (an installed copy
+    /// and a development build share the file) before giving up.
+    static let busyTimeoutMs: Int32 = 5_000
 
+    /// Why the last write failed, or nil when it worked. Read and written on `queue`.
+    private var writeProblem: String?
+    /// Posted on the main queue when writes start failing (`object` is the
+    /// reason, a String) or work again (`object` is nil).
+    static let writeProblemChanged = Notification.Name("com.sevagbardakjian.snap.bandwidthHistoryWriteProblem")
+
+    /// Opens (or creates) the database at `file` and deletes rows older than
+    /// `retention`. A nil file keeps everything in memory.
+    init(file: URL?, retention: BandwidthRetention) {
+        self.file = file
+        self.retention = retention
+        if let file {
+            try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(),
+                                                     withIntermediateDirectories: true)
+        }
         open()
         createSchema()
-        pruneOldSamples(olderThan: 30 * 86_400)
+        applyRetention(retention)
     }
 
     deinit {
@@ -105,16 +166,30 @@ final class BandwidthHistoryStore {
 
     // MARK: Open / schema
 
+    /// The open's result, so each write while the database couldn't be
+    /// opened reports why ("History isn't being saved: ...").
+    private var openResult: Int32 = SQLITE_OK
+
     private func open() {
         let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
-        let rc = sqlite3_open_v2(dateFile.path, &db, flags, nil)
+        let path = file?.path ?? ":memory:"
+        let rc = sqlite3_open_v2(path, &db, flags, nil)
+        openResult = rc
         if rc != SQLITE_OK {
-            NSLog("SNAP: BandwidthHistoryStore failed to open \(dateFile.path): \(rc)")
+            NSLog("SNAP: BandwidthHistoryStore failed to open \(path): \(rc)")
+            sqlite3_close(db)   // a failed open still hands back a handle
             db = nil
         } else {
+            // Wait for another copy of SNAP instead of failing at once.
+            sqlite3_busy_timeout(db, Self.busyTimeoutMs)
+            // A new file gives freed pages back to the disk. Must come before
+            // the first table; an existing file is switched in reclaimSpace().
+            exec("PRAGMA auto_vacuum=INCREMENTAL")
             // Larger cache + WAL for better concurrent read while writing.
             exec("PRAGMA journal_mode=WAL")
             exec("PRAGMA synchronous=NORMAL")
+            // Shrink the -wal file back after a checkpoint
+            exec("PRAGMA journal_size_limit=4194304")
         }
     }
 
@@ -137,17 +212,74 @@ final class BandwidthHistoryStore {
         exec("CREATE INDEX IF NOT EXISTS idx_samples_iface_ts ON samples(iface, ts)")
     }
 
-    private func pruneOldSamples(olderThan seconds: TimeInterval) {
-        let cutoff = Date().addingTimeInterval(-seconds).timeIntervalSince1970
+    /// Deletes rows older than `retention` and gives the space back. Runs
+    /// when the store opens and when the choice changes in Settings; while
+    /// the monitor writes, `insert` repeats it every `pruneInterval`.
+    func applyRetention(_ retention: BandwidthRetention, now: Date = Date()) {
         queue.async { [weak self] in
-            guard let self = self, let db = self.db else { return }
-            var stmt: OpaquePointer?
-            if sqlite3_prepare_v2(db, "DELETE FROM samples WHERE ts < ?1", -1, &stmt, nil) == SQLITE_OK {
-                sqlite3_bind_double(stmt, 1, cutoff)
-                sqlite3_step(stmt)
-            }
-            sqlite3_finalize(stmt)
+            guard let self else { return }
+            self.retention = retention
+            self.prune(now: now)
         }
+    }
+
+    /// Call on `queue`.
+    private func prune(now: Date) {
+        lastPrune = now
+        guard let db else { return }
+        let cutoff = now.addingTimeInterval(-retention.seconds).timeIntervalSince1970
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "DELETE FROM samples WHERE ts < ?1", -1, &stmt, nil) == SQLITE_OK {
+            sqlite3_bind_double(stmt, 1, cutoff)
+            sqlite3_step(stmt)
+        }
+        sqlite3_finalize(stmt)
+        if sqlite3_changes(db) > 0 { reclaimSpace() }
+    }
+
+    /// Prunes when the last prune was `pruneInterval` or more ago. Call on `queue`.
+    private func pruneIfDue(now: Date) {
+        if now.timeIntervalSince(lastPrune) >= Self.pruneInterval { prune(now: now) }
+    }
+
+    /// Gives free pages back to the disk. A file from before 1.6.0 has no
+    /// auto-vacuum, and switching it on takes one full VACUUM; that runs only
+    /// once a quarter of the file is free space (and at least 4 MB), since
+    /// it rewrites the whole file. After that each prune frees its pages
+    /// with a quick incremental vacuum. Call on `queue`.
+    private func reclaimSpace() {
+        let pages = pragmaInt("page_count")
+        let free = pragmaInt("freelist_count")
+        if pragmaInt("auto_vacuum") == 2 {
+            if free > 0 { exec("PRAGMA incremental_vacuum") }
+        } else if Self.worthVacuuming(pages: pages, freePages: free, pageSize: pragmaInt("page_size")) {
+            exec("PRAGMA auto_vacuum=INCREMENTAL")
+            exec("VACUUM")
+        } else {
+            return
+        }
+        // VACUUM and big deletes go through the -wal file; empty it now
+        exec("PRAGMA wal_checkpoint(TRUNCATE)")
+    }
+
+    /// Whether a full VACUUM is worth rewriting the file for.
+    static func worthVacuuming(pages: Int, freePages: Int, pageSize: Int) -> Bool {
+        guard pages > 0, freePages > 0 else { return false }
+        return freePages * 4 >= pages && freePages * Swift.max(pageSize, 512) >= 4 * 1_048_576
+    }
+
+    /// One integer PRAGMA, or 0. Call on `queue`.
+    private func pragmaInt(_ name: String) -> Int {
+        guard let db else { return 0 }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "PRAGMA \(name)", -1, &stmt, nil) == SQLITE_OK else { return 0 }
+        defer { sqlite3_finalize(stmt) }
+        return sqlite3_step(stmt) == SQLITE_ROW ? Int(sqlite3_column_int64(stmt, 0)) : 0
+    }
+
+    /// Pages in the file and how many are free, for tests and the size shown in Settings.
+    func storageStats() -> (pages: Int, freePages: Int, autoVacuum: Int) {
+        queue.sync { (pragmaInt("page_count"), pragmaInt("freelist_count"), pragmaInt("auto_vacuum")) }
     }
 
     @discardableResult
@@ -167,8 +299,9 @@ final class BandwidthHistoryStore {
     // MARK: Insert
 
     /// Insert one sample. Called from BandwidthMonitor on the main actor;
-    /// the actual SQL write happens off-thread via the serial queue.
-    func insert(_ s: HistorySample) {
+    /// the actual SQL write happens off-thread via the serial queue. Old
+    /// rows are pruned along the way when one is due (`now` is for tests).
+    func insert(_ s: HistorySample, now: Date = Date()) {
         let ts = s.ts.timeIntervalSince1970
         let iface = s.iface
         let rx = s.rxBps
@@ -181,11 +314,22 @@ final class BandwidthHistoryStore {
         let qual = s.quality
 
         queue.async { [weak self] in
-            guard let self = self, let db = self.db else { return }
+            guard let self = self else { return }
+            guard let db = self.db else {
+                // Couldn't open the database: say so instead of dropping
+                // every sample without a word
+                self.noteWrite(self.openResult == SQLITE_OK ? SQLITE_CANTOPEN : self.openResult)
+                return
+            }
             var stmt: OpaquePointer?
             let sql = "INSERT INTO samples (ts, iface, rx_bps, tx_bps, lat_ms, jit_ms, loss_pct, retx_pct, dns_ms, quality) VALUES (?,?,?,?,?,?,?,?,?,?)"
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
-            defer { sqlite3_finalize(stmt) }
+            var rc = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+            defer {
+                sqlite3_finalize(stmt)
+                self.noteWrite(rc)
+                if rc == SQLITE_DONE { self.pruneIfDue(now: now) }
+            }
+            guard rc == SQLITE_OK else { return }
             sqlite3_bind_double(stmt, 1, ts)
             sqlite3_bind_text(stmt, 2, iface, -1, Self.SQLITE_TRANSIENT)
             sqlite3_bind_double(stmt, 3, rx)
@@ -196,7 +340,41 @@ final class BandwidthHistoryStore {
             Self.bindOptionalDouble(stmt, 8, retx)
             Self.bindOptionalDouble(stmt, 9, dns)
             if let q = qual { sqlite3_bind_int(stmt, 10, Int32(q)) } else { sqlite3_bind_null(stmt, 10) }
-            sqlite3_step(stmt)
+            rc = sqlite3_step(stmt)
+        }
+    }
+
+    /// Why a write with result `rc` failed, in words for the Bandwidth
+    /// Monitor, or nil when it worked.
+    static func writeProblem(for rc: Int32) -> String? {
+        switch rc & 0xFF {   // the primary result code
+        case SQLITE_OK, SQLITE_DONE, SQLITE_ROW: return nil
+        case SQLITE_FULL:               return "the disk is full"
+        case SQLITE_BUSY, SQLITE_LOCKED: return "another copy of SNAP is using the history file"
+        case SQLITE_READONLY, SQLITE_PERM, SQLITE_CANTOPEN: return "SNAP can't write to the history file"
+        case SQLITE_IOERR:              return "the disk reported an error"
+        case SQLITE_CORRUPT, SQLITE_NOTADB: return "the history file is damaged"
+        default:                        return "a database error (code \(rc))"
+        }
+    }
+
+    /// Records a write's result. Logs and posts only when writes start
+    /// failing or work again, not once a second. Call on `queue`.
+    private func noteWrite(_ rc: Int32) {
+        let problem = Self.writeProblem(for: rc)
+        guard problem != writeProblem else { return }
+        writeProblem = problem
+        if let problem { NSLog("SNAP: bandwidth history write failed (\(rc)): \(problem)") }
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: Self.writeProblemChanged, object: problem)
+        }
+    }
+
+    /// Why history isn't being saved right now, or nil, handed back on the main queue.
+    func currentWriteProblem(completion: @escaping (String?) -> Void) {
+        queue.async { [weak self] in
+            let p = self?.writeProblem
+            DispatchQueue.main.async { completion(p) }
         }
     }
 
@@ -270,17 +448,39 @@ final class BandwidthHistoryStore {
         }
     }
 
-    /// Total row count — used as a quick sanity check + storage indicator.
+    /// Total row count. Blocks until the count is done (a full scan), so
+    /// views use `rowCount(completion:)`.
     func rowCount() -> Int {
-        return queue.sync {
-            guard let db = db else { return 0 }
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM samples", -1, &stmt, nil) == SQLITE_OK else { return 0 }
-            defer { sqlite3_finalize(stmt) }
-            if sqlite3_step(stmt) == SQLITE_ROW {
-                return Int(sqlite3_column_int(stmt, 0))
-            }
-            return 0
+        queue.sync { countRows() }
+    }
+
+    /// Call on `queue`.
+    private func countRows() -> Int {
+        guard let db = db else { return 0 }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM samples", -1, &stmt, nil) == SQLITE_OK else { return 0 }
+        defer { sqlite3_finalize(stmt) }
+        if sqlite3_step(stmt) == SQLITE_ROW {
+            return Int(sqlite3_column_int64(stmt, 0))
+        }
+        return 0
+    }
+
+    /// The row count, worked out off the main thread and handed back on it.
+    func rowCount(completion: @escaping (Int) -> Void) {
+        queue.async { [weak self] in
+            let n = self?.countRows() ?? 0
+            DispatchQueue.main.async { completion(n) }
+        }
+    }
+
+    /// Bytes on disk: the database and its -wal and -shm files.
+    var sizeOnDisk: Int64 {
+        guard let file else { return 0 }
+        let fm = FileManager.default
+        return [file.path, file.path + "-wal", file.path + "-shm"].reduce(Int64(0)) { total, path in
+            let size = (try? fm.attributesOfItem(atPath: path)[.size] as? NSNumber)?.int64Value ?? 0
+            return total + size
         }
     }
 
@@ -290,6 +490,7 @@ final class BandwidthHistoryStore {
             guard let db = self?.db else { return }
             sqlite3_exec(db, "DELETE FROM samples", nil, nil, nil)
             sqlite3_exec(db, "VACUUM", nil, nil, nil)
+            sqlite3_exec(db, "PRAGMA wal_checkpoint(TRUNCATE)", nil, nil, nil)
         }
     }
 

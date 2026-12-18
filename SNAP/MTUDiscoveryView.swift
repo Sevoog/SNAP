@@ -227,8 +227,8 @@ struct MTUDiscoveryView: View {
         error = ""
 
         let h = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard lowerBound > 0 && upperBound > lowerBound else {
-            error = "Invalid bound range"; return
+        if let problem = Self.rangeProblem(lower: lowerBound, upper: upperBound) {
+            error = problem; return
         }
         let lo = lowerBound
         let hi = upperBound
@@ -295,6 +295,19 @@ struct MTUDiscoveryView: View {
         }
     }
 
+    /// The largest payload ping can send over IPv4 (65535 minus the 28 bytes
+    /// of IPv4 and ICMP headers). Bigger numbers used to overflow the search.
+    nonisolated static let maxPayload = 65507
+
+    /// What's wrong with the range, or nil when it can be searched.
+    nonisolated static func rangeProblem(lower: Int, upper: Int) -> String? {
+        if lower < 1 || upper < 1 || lower > maxPayload || upper > maxPayload {
+            return "Enter sizes from 1 to \(maxPayload) bytes."
+        }
+        if upper <= lower { return "The first size must be smaller than the second." }
+        return nil
+    }
+
     /// Payload for the "does it answer at all" ping: small enough that it
     /// never needs fragmenting.
     nonisolated static let reachabilityPayload = 56
@@ -303,14 +316,23 @@ struct MTUDiscoveryView: View {
         "\(host) didn't answer a ping, so SNAP can't measure the path. Check the address, or try a host that answers ping, such as 1.1.1.1."
     }
 
-    /// Sends a single DF-set ICMP echo via system ping. Returns true if it gets through.
+    /// Echoes sent per size. One lost packet on a lossy path used to read
+    /// as "too big"; now a size fails only when none of these come back.
+    nonisolated static let probesPerSize = 3
+
+    /// Arguments for testing one size: up to `probesPerSize` DF-set echoes,
+    /// half a second apart, stopping at the first reply (-o).
+    nonisolated static func pingDFArgs(host: String, payload: Int) -> [String] {
+        ["-c", "\(probesPerSize)", "-o", "-i", "0.5", "-W", "2000", "-D", "-s", "\(payload)", host]
+    }
+
+    /// Sends DF-set ICMP echoes via system ping. Returns true if any gets through.
     fileprivate static func pingDF(host: String, payload: Int) async -> Bool {
-        let out = await Shell.run("/sbin/ping",
-                                  args: ["-c", "1", "-W", "2000", "-D", "-s", "\(payload)", host])
+        let out = await Shell.run("/sbin/ping", args: pingDFArgs(host: host, payload: payload))
         return pingPassed(out)
     }
 
-    /// Reads one `ping -c 1` run's output: true if the echo came back.
+    /// Reads one `pingDFArgs` run's output: true if any echo came back.
     nonisolated static func pingPassed(_ out: String) -> Bool {
         // Successful: "1 packets transmitted, 1 packets received"
         // Fail w/ DF: "Message too long" or "0 packets received"

@@ -64,6 +64,9 @@ final class BulkDiscoveryModel: ObservableObject {
     @Published var errorMessage: String?
     /// macOS gave no ARP entries, so assets have no MAC or OUI vendor
     @Published var macsWithheld = false
+    /// The range as it was when the last scan started; exports use this, so
+    /// editing the field afterwards doesn't relabel the results.
+    @Published private(set) var scannedRange: String = ""
 
     private var task: Task<Void, Never>?
     // Identifies the current run. A cancelled run keeps going until its
@@ -103,6 +106,7 @@ final class BulkDiscoveryModel: ObservableObject {
             return
         }
         total = hosts.count
+        scannedRange = cidr.trimmingCharacters(in: .whitespacesAndNewlines)
         isRunning = true
         status = "Sweeping \(total) hosts…"
         let snmp = probeSNMP
@@ -145,33 +149,24 @@ final class BulkDiscoveryModel: ObservableObject {
         let arpMap = await readARPCache()
         let withheld = arpMap.isEmpty && !live.isEmpty
         await MainActor.run { self.macsWithheld = withheld }
-        let semaphore = AsyncSemaphore(limit: 12)
-
-        await withTaskGroup(of: DiscoveredAsset.self) { group in
-            for ip in live {
-                if Task.isCancelled { break }
-                await semaphore.wait()
-                group.addTask { [weak self] in
-                    defer { Task { await semaphore.signal() } }
-                    return await self?.probe(ip: ip,
-                                             arpMap: arpMap,
-                                             doSNMP: doSNMP,
-                                             community: community,
-                                             doPorts: doPorts) ?? DiscoveredAsset(
-                        id: ip, ip: ip, mac: nil, hostname: nil, vendor: nil,
-                        model: nil, role: .unknown, openPorts: [],
-                        sysName: nil, sysDescr: nil, sysObjectID: nil,
-                        lastSeen: Date())
-                }
-            }
-            for await a in group {
-                if Task.isCancelled || runID != id { break }
-                await MainActor.run {
-                    self.assets.append(a)
-                    self.assets.sort { ipLessThan($0.ip, $1.ip) }
-                }
-            }
-        }
+        // Twelve hosts at a time, a new one starting as each finishes, so
+        // results show up while the rest are still being probed.
+        await Self.boundedForEach(live, limit: 12, work: { [weak self] ip in
+            await self?.probe(ip: ip,
+                              arpMap: arpMap,
+                              doSNMP: doSNMP,
+                              community: community,
+                              doPorts: doPorts) ?? DiscoveredAsset(
+                id: ip, ip: ip, mac: nil, hostname: nil, vendor: nil,
+                model: nil, role: .unknown, openPorts: [],
+                sysName: nil, sysDescr: nil, sysObjectID: nil,
+                lastSeen: Date())
+        }, handle: { a in
+            guard !Task.isCancelled, self.runID == id else { return false }
+            self.assets.append(a)
+            self.assets.sort { ipLessThan($0.ip, $1.ip) }
+            return true
+        })
 
         guard !Task.isCancelled, runID == id else { return }
         await MainActor.run {
@@ -184,29 +179,56 @@ final class BulkDiscoveryModel: ObservableObject {
 
     private static let alivePorts: [UInt16] = [80, 22, 443, 8443, 161, 445, 23]
 
-    private func aliveSweep(_ hosts: [String], id: UUID) async -> [String] {
-        let sem = AsyncSemaphore(limit: 64)
-        var alive: [String] = []
+    /// Connections the aliveness sweep may have open at once. A Mac app
+    /// starts with a limit of 256 open files, and the rest of the app needs
+    /// some of them. Past the limit a connection fails at once, which reads
+    /// as "no answer", so live hosts were reported as not there.
+    nonisolated static let aliveSocketBudget = 168
+    /// Hosts checked at once: every host opens one connection per port.
+    static var aliveHostLimit: Int { max(1, aliveSocketBudget / alivePorts.count) }
 
-        await withTaskGroup(of: String?.self) { group in
-            for host in hosts {
-                if Task.isCancelled { break }
-                await sem.wait()
-                group.addTask {
-                    defer { Task { await sem.signal() } }
-                    let isAlive = await Self.tcpAlive(host: host, ports: Self.alivePorts, timeout: 0.8)
-                    return isAlive ? host : nil
-                }
+    private func aliveSweep(_ hosts: [String], id: UUID) async -> [String] {
+        var alive: [String] = []
+        // Results are read as each host finishes (not after the last one is
+        // started), so the Scanned counter moves during the sweep.
+        await Self.boundedForEach(hosts, limit: Self.aliveHostLimit, work: { host in
+            let isAlive = await Self.tcpAlive(host: host, ports: Self.alivePorts, timeout: 0.8)
+            return isAlive ? host : nil
+        }, handle: { result in
+            guard !Task.isCancelled, self.runID == id else { return false }
+            if let ip = result { alive.append(ip) }
+            self.scanned += 1
+            return true
+        })
+        return alive
+    }
+
+    /// Runs `work` on each item with at most `limit` running at once,
+    /// starting the next item each time one finishes, and passes every
+    /// result to `handle` as soon as it arrives. `handle` returns false to
+    /// stop: nothing more is started and running work is cancelled.
+    static func boundedForEach<Item: Sendable, Output: Sendable>(
+        _ items: [Item],
+        limit: Int,
+        work: @escaping @Sendable (Item) async -> Output,
+        handle: (Output) async -> Bool
+    ) async {
+        await withTaskGroup(of: Output.self) { group in
+            var next = 0
+            func startNext() {
+                let item = items[next]
+                next += 1
+                group.addTask { await work(item) }
             }
-            // Results are consumed serially in this for-await loop, so no
-            // explicit lock is needed around the local `alive` array.
-            for await result in group {
-                if Task.isCancelled || runID != id { break }
-                if let ip = result { alive.append(ip) }
-                await MainActor.run { self.scanned += 1 }
+            while next < min(max(1, limit), items.count), !Task.isCancelled { startNext() }
+            while let result = await group.next() {
+                guard await handle(result), !Task.isCancelled else {
+                    group.cancelAll()
+                    return
+                }
+                if next < items.count { startNext() }
             }
         }
-        return alive
     }
 
     /// True if TCP-connect to *any* of the given ports gets an answer within
@@ -253,7 +275,8 @@ final class BulkDiscoveryModel: ObservableObject {
 
         // MAC + vendor + role from ARP cache + OUI registry.
         if let mac = arpMap[ip] {
-            asset.mac = mac.uppercased()
+            // arp drops leading zeros (0:1e:c2:...); show the padded form.
+            asset.mac = (OUIDatabase.paddedMAC(mac) ?? mac).uppercased()
             if let hint = OUIDatabase.roleHint(mac) {
                 asset.vendor = hint.vendor
                 if hint.role != .unknown { asset.role = hint.role }
@@ -327,8 +350,8 @@ final class BulkDiscoveryModel: ObservableObject {
                                             SNMPOID.sysObjectID,
                                             SNMPOID.sysName])
             let byOID = Dictionary(vbs.map { ($0.oid, $0.value) }, uniquingKeysWith: { first, _ in first })
-            let descr = byOID[SNMPOID.sysDescr]?.description
-            let name  = byOID[SNMPOID.sysName]?.description
+            let descr = Self.sysText(byOID[SNMPOID.sysDescr])
+            let name  = Self.sysText(byOID[SNMPOID.sysName])
             var oidStr: String?
             var vendor: String?
             var model: String?
@@ -347,10 +370,22 @@ final class BulkDiscoveryModel: ObservableObject {
         }
     }
 
+    /// sysDescr or sysName as text. A device that doesn't have the object
+    /// (noSuchObject and the like) or leaves it blank gives nil, not the
+    /// placeholder "(noSuchObject)".
+    nonisolated static func sysText(_ v: SNMPValue?) -> String? {
+        guard let v, !v.isException, v != .null else { return nil }
+        let s = v.description.trimmingCharacters(in: .whitespacesAndNewlines)
+        return s.isEmpty ? nil : s
+    }
+
     // MARK: - Export
 
+    /// What the exports name as the range: the one that was scanned.
+    private var exportRange: String { scannedRange.isEmpty ? cidr : scannedRange }
+
     func exportText() -> String {
-        var s = "Bulk subnet discovery — \(cidr)\n"
+        var s = "Bulk subnet discovery: \(exportRange)\n"
         s += "\(alive) live host\(alive == 1 ? "" : "s") of \(total) scanned · \(assets.count) inventoried\n\n"
         s += "ip\tmac\thostname\tvendor\tmodel\trole\tports\tsysName\n"
         for a in assets {
@@ -378,7 +413,7 @@ final class BulkDiscoveryModel: ObservableObject {
 
     func exportJSON() -> String {
         let payload: [String: Any] = [
-            "cidr": cidr,
+            "cidr": exportRange,
             "scanned": total,
             "alive": alive,
             "captured_at": ISO8601DateFormatter().string(from: Date()),
@@ -560,10 +595,11 @@ struct BulkDiscoveryView: View {
             .fixedSize()
             .disabled(model.isRunning)
         if model.probeSNMP {
-            TextField("community", text: $model.community)
+            SecureField("community", text: $model.community)
                 .textFieldStyle(.roundedBorder).frame(width: 90)
                 .disabled(model.isRunning)
                 .onSubmit { if !model.isRunning { model.start() } }
+                .help("The SNMP community string: a read-only password set on your devices. Many devices use public.")
         }
     }
 

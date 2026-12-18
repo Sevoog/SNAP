@@ -19,6 +19,9 @@ struct DNSBenchmarkView: View {
     @State private var progress: Double = 0
     @State private var isRunning = false
     @State private var error = ""
+    @State private var runTask: Task<Void, Never>?
+    /// New for every run, so an earlier run's late results are dropped
+    @State private var runID = UUID()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -32,6 +35,8 @@ struct DNSBenchmarkView: View {
             }
         }
         .tabNavigationTitle(.dnsBenchmark)
+        // Closing the main window stops the run, as it does for Ping
+        .onDisappear { stop() }
     }
 
     private var toolbar: some View {
@@ -56,11 +61,17 @@ struct DNSBenchmarkView: View {
                               json: { exportJSON() })
                     .fixedSize()
             }
-            Button(isRunning ? "Running…" : "Run Benchmark") { run() }
-                .buttonStyle(.borderedProminent)
-                .disabled(isRunning)
-                .keyboardShortcut(.return)
-                .fixedSize()
+            if isRunning {
+                Button("Stop") { stop() }
+                    .buttonStyle(.bordered)
+                    .tint(.red)
+                    .fixedSize()
+            } else {
+                Button("Run Benchmark") { run() }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.return)
+                    .fixedSize()
+            }
         }
         .padding(.horizontal, 16).padding(.vertical, 10)
         .background(NS.bg0)
@@ -110,13 +121,19 @@ struct DNSBenchmarkView: View {
                             .foregroundStyle(NS.text3)
                     }.width(80)
                     TableColumn("Loss") { r in
-                        let lossPct = r.totalAttempts == 0 ? 0 : Int((Double(r.failures) / Double(r.totalAttempts)) * 100)
-                        Text("\(lossPct)%")
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(lossPct == 0 ? NS.green : (lossPct < 20 ? NS.amber : NS.red))
+                        // No results yet: "…" (still waiting), not a green "0%"
+                        if let lossPct = Self.lossPercent(failures: r.failures, attempts: r.totalAttempts) {
+                            Text("\(lossPct)%")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(lossPct == 0 ? NS.green : (lossPct < 20 ? NS.amber : NS.red))
+                        } else {
+                            Text("…")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(NS.text3)
+                        }
                     }.width(60)
                     TableColumn("Samples") { r in
-                        Text("\(r.totalAttempts - r.failures)/\(r.totalAttempts)")
+                        Text(r.totalAttempts == 0 ? "…" : "\(r.totalAttempts - r.failures)/\(r.totalAttempts)")
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(.secondary)
                     }.width(80)
@@ -189,41 +206,96 @@ struct DNSBenchmarkView: View {
         progress = 0
 
         let perResolver = samplesPerResolver
-        let totalResolvers = Double(resolvers.count)
+        // The bar moves once per query, not once per finished resolver
+        let step = 1.0 / Double(max(1, resolvers.count * perResolver * basket.count))
+        let id = UUID()
+        runID = id
 
-        Task.detached {
-            await withTaskGroup(of: BenchmarkRow.self) { group in
+        runTask = Task.detached {
+            var missingByResolver: [Set<String>] = []
+            await withTaskGroup(of: (BenchmarkRow, Set<String>).self) { group in
                 for r in resolvers {
                     group.addTask {
                         var samples: [Double] = []
                         var failures = 0
-                        for _ in 0..<perResolver {
+                        var attempts = 0
+                        var missing = Set<String>()
+                        rounds: for _ in 0..<perResolver {
                             for d in basket {
-                                let res = await Self.timedQuery(server: r.ip, name: d)
-                                if let ms = res { samples.append(ms) } else { failures += 1 }
+                                // Stop: keep what this resolver measured so far
+                                if Task.isCancelled { break rounds }
+                                attempts += 1
+                                switch await Self.timedQuery(server: r.ip, name: d) {
+                                case .answered(let ms):
+                                    samples.append(ms)
+                                case .noSuchName(let ms):
+                                    // The resolver answered, so it counts as
+                                    // a timed reply, not a loss
+                                    samples.append(ms)
+                                    missing.insert(d)
+                                case .failed:
+                                    failures += 1
+                                }
+                                await MainActor.run {
+                                    guard runID == id else { return }
+                                    progress = min(1.0, progress + step)
+                                }
                             }
                         }
-                        return BenchmarkRow(
+                        return (BenchmarkRow(
                             id: r.id, name: r.name, ip: r.ip,
                             samples: samples,
                             failures: failures,
-                            totalAttempts: perResolver * basket.count
-                        )
+                            totalAttempts: attempts
+                        ), missing)
                     }
                 }
-                for await finalRow in group {
+                for await (finalRow, missing) in group {
+                    missingByResolver.append(missing)
                     await MainActor.run {
+                        guard runID == id else { return }
                         if let i = rows.firstIndex(where: { $0.id == finalRow.id }) {
                             rows[i] = finalRow
                         }
-                        progress = min(1.0, progress + 1.0 / totalResolvers)
                     }
                 }
             }
+            let missingNames = Self.missingNames(basket: basket, missingByResolver: missingByResolver)
             await MainActor.run {
+                guard runID == id else { return }
+                if let note = Self.missingNamesText(missingNames) {
+                    error = error.isEmpty ? note : error + " " + note
+                }
                 isRunning = false
                 progress = 1.0
+                runTask = nil
             }
+        }
+    }
+
+    /// Stops a run. Queries already sent finish within their 2 s timeout;
+    /// each resolver's row keeps the results it had.
+    private func stop() {
+        guard isRunning else { return }
+        runTask?.cancel()
+        runTask = nil
+        isRunning = false
+    }
+
+    /// Names in the basket that most resolvers said don't exist (NXDOMAIN),
+    /// in basket order: almost always a typo in the domain list.
+    nonisolated static func missingNames(basket: [String], missingByResolver: [Set<String>]) -> [String] {
+        guard !missingByResolver.isEmpty else { return [] }
+        return basket.filter { name in
+            missingByResolver.filter { $0.contains(name) }.count * 2 > missingByResolver.count
+        }
+    }
+
+    nonisolated static func missingNamesText(_ names: [String]) -> String? {
+        switch names.count {
+        case 0:  return nil
+        case 1:  return "\(names[0]) doesn't exist. Check the spelling in the domain list."
+        default: return "These names don't exist: \(names.joined(separator: ", ")). Check the spelling in the domain list."
         }
     }
 
@@ -243,15 +315,32 @@ struct DNSBenchmarkView: View {
         return inet_pton(AF_INET, s, &addr) == 1
     }
 
-    private static func timedQuery(server: String, name: String) async -> Double? {
+    enum QueryOutcome: Equatable {
+        case answered(Double)
+        /// NXDOMAIN: the resolver answered quickly that the name doesn't exist
+        case noSuchName(Double)
+        case failed
+    }
+
+    /// How one query went. `query` is swappable for tests.
+    nonisolated static func outcome(server: String, name: String,
+                                    query: (String, String) throws -> DNSResult = {
+                                        try DNSWire.query(server: $0, name: $1, type: .a, timeout: 2.0)
+                                    }) -> QueryOutcome {
+        let t0 = Date()
+        do {
+            return .answered(try query(server, name).elapsedMs)
+        } catch DNSWireError.rcode(3) {
+            return .noSuchName(Date().timeIntervalSince(t0) * 1000)
+        } catch {
+            return .failed
+        }
+    }
+
+    private static func timedQuery(server: String, name: String) async -> QueryOutcome {
         await withCheckedContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
-                do {
-                    let r = try DNSWire.query(server: server, name: name, type: .a, timeout: 2.0)
-                    cont.resume(returning: r.elapsedMs)
-                } catch {
-                    cont.resume(returning: nil)
-                }
+                cont.resume(returning: outcome(server: server, name: name))
             }
         }
     }
@@ -259,13 +348,32 @@ struct DNSBenchmarkView: View {
     // MARK: Sorting / Display
 
     private func sortRows(_ a: BenchmarkRow, _ b: BenchmarkRow) -> Bool {
-        let aLoss = a.totalAttempts == 0 ? 1.0 : Double(a.failures) / Double(a.totalAttempts)
-        let bLoss = b.totalAttempts == 0 ? 1.0 : Double(b.failures) / Double(b.totalAttempts)
-        // Resolvers that lost any query rank below ones with no loss, all else equal
-        if (aLoss == 0) != (bLoss == 0) { return aLoss < bLoss }
-        let aMed = a.medianMs ?? .infinity
-        let bMed = b.medianMs ?? .infinity
-        return aMed < bMed
+        let aScore = Self.rankScore(samples: a.samples, failures: a.failures)
+        let bScore = Self.rankScore(samples: b.samples, failures: b.failures)
+        if aScore != bScore { return aScore < bScore }
+        // Same score: fewer losses first
+        return a.failures < b.failures
+    }
+
+    /// What the ranking sorts by: the median reply time plus the loss rate
+    /// times the 2 s timeout, so each lost query costs its share of a full
+    /// wait. One loss in 150 adds about 13 ms; losing 10% adds 200 ms. A
+    /// resolver that lost every query ranks after all that answered, and
+    /// one with no results yet ranks last.
+    nonisolated static func rankScore(samples: [Double], failures: Int, timeoutMs: Double = 2000) -> Double {
+        let attempts = samples.count + max(0, failures)
+        guard attempts > 0 else { return .infinity }
+        guard !samples.isEmpty else { return .greatestFiniteMagnitude }
+        let sorted = samples.sorted()
+        let n = sorted.count
+        let median = n % 2 == 0 ? (sorted[n/2 - 1] + sorted[n/2]) / 2 : sorted[n/2]
+        return median + Double(max(0, failures)) / Double(attempts) * timeoutMs
+    }
+
+    /// Whole-number loss percentage, or nil when nothing was sent yet.
+    nonisolated static func lossPercent(failures: Int, attempts: Int) -> Int? {
+        guard attempts > 0 else { return nil }
+        return Int((Double(failures) / Double(attempts)) * 100)
     }
 
     private func rankOf(_ row: BenchmarkRow) -> Int {
@@ -298,9 +406,9 @@ struct DNSBenchmarkView: View {
             let mean = r.meanMs.map { String(format: "%.1f", $0) } ?? "—"
             let med  = r.medianMs.map { String(format: "%.1f", $0) } ?? "—"
             let p95  = r.p95Ms.map { String(format: "%.1f", $0) } ?? "—"
-            let lossPct = r.totalAttempts == 0 ? 0 : Int((Double(r.failures) / Double(r.totalAttempts)) * 100)
+            let loss = Self.lossPercent(failures: r.failures, attempts: r.totalAttempts).map { "\($0)%" } ?? "n/a"
             out += "\(r.name)  \(r.ip)\n"
-            out += "    mean=\(mean)ms  median=\(med)ms  p95=\(p95)ms  loss=\(lossPct)%\n"
+            out += "    mean=\(mean)ms  median=\(med)ms  p95=\(p95)ms  loss=\(loss)\n"
         }
         return out
     }

@@ -27,6 +27,8 @@ struct InfoView: View {
     @State private var selectedName: String? = nil
     @State private var dhcpLease: DHCPLeaseInfo? = nil
     @State private var dhcpLoading: Bool = false
+    // Bumped by Refresh so the Wi-Fi card reads CoreWLAN again
+    @State private var wifiRefresh = 0
 
     private var selectedInterface: InterfaceInfo? {
         provider.interfaces.first { $0.name == selectedName }
@@ -49,10 +51,10 @@ struct InfoView: View {
             // their toolbar items would otherwise show on every other tab.
             if isActiveTab {
                 ToolbarItem(placement: .primaryAction) {
-                    Button { provider.refresh() } label: {
+                    Button { refreshAll() } label: {
                         Label("Refresh", systemImage: "arrow.clockwise")
                     }
-                    .help("Re-enumerate interfaces")
+                    .help("Reload interfaces, Wi-Fi and DHCP details")
                 }
                 ToolbarItem(placement: .primaryAction) {
                     ToolActionBar("Network Info",
@@ -68,13 +70,24 @@ struct InfoView: View {
         .onAppear { loadDHCPForSelected() }
     }
 
+    /// The interface list, plus the Wi-Fi and DHCP cards, which are
+    /// otherwise read only when they first appear or the selection changes.
+    private func refreshAll() {
+        provider.refresh()
+        wifiRefresh &+= 1
+        loadDHCPForSelected()
+    }
+
     private func loadDHCPForSelected() {
-        guard let iface = selectedName else { dhcpLease = nil; return }
+        guard let iface = selectedName else { dhcpLease = nil; dhcpLoading = false; return }
         dhcpLease = nil
         dhcpLoading = true
         Task {
             let lease = await DHCPHelper.fetchLease(iface: iface)
             await MainActor.run {
+                // Switching interfaces quickly can let an earlier, slower
+                // lookup finish last: keep only the selected interface's lease
+                guard self.selectedName == iface else { return }
                 self.dhcpLease = lease
                 self.dhcpLoading = false
             }
@@ -93,7 +106,7 @@ struct InfoView: View {
                 Spacer()
                 Text("\(provider.interfaces.count)")
                     .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(NS.text4)
+                    .foregroundStyle(NS.text3)
             }
             .padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 8)
 
@@ -125,7 +138,7 @@ struct InfoView: View {
         }
         // The tab stays alive in the background; reload on return, as
         // opening the tab always did.
-        .onTabVisibilityChange(shown: { provider.refresh() })
+        .onTabVisibilityChange(shown: { refreshAll() })
         .onChange(of: provider.interfaces.count, { _, _ in
             if selectedName == nil {
                 selectedName = provider.activeRouteInterface ?? provider.interfaces.first?.name
@@ -145,7 +158,7 @@ struct InfoView: View {
                     IPv4Card(iface: iface, isActiveRoute: provider.activeRouteInterface == iface.name)
                     IPv6Card(iface: iface)
                     if iface.mediaType == .wifi {
-                        WiFiCard(iface: iface)
+                        WiFiCard(iface: iface, refreshToken: wifiRefresh)
                     }
                     TrafficCard(iface: iface)
                     if let lease = dhcpLease {
@@ -516,6 +529,7 @@ private struct IPv6Card: View {
 
 private struct WiFiCard: View {
     let iface: InterfaceInfo
+    let refreshToken: Int
     @State private var snapshot: WiFiSnapshot? = nil
 
     var body: some View {
@@ -540,6 +554,7 @@ private struct WiFiCard: View {
             }
         }
         .onAppear { snapshot = WiFiSnapshot.fetch() }
+        .onChange(of: refreshToken) { snapshot = WiFiSnapshot.fetch() }
     }
 }
 

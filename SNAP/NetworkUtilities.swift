@@ -93,7 +93,20 @@ enum Shell {
         }
     }
 
+    /// Runs `command` and hands each output line (stdout and stderr merged)
+    /// to `onLine` on the main thread, in order, then calls `onFinish` once
+    /// after the last line.
     static func stream(_ command: String, args: [String] = [], onLine: @escaping (String) -> Void, onFinish: @escaping () -> Void) -> Process {
+        stream(command, args: args, onLines: { lines in lines.forEach(onLine) }, onFinish: onFinish)
+    }
+
+    /// Like `stream(_:args:onLine:onFinish:)`, but lines that arrive while the
+    /// main thread is busy are handed over together in one call, so a fast
+    /// producer (tcpdump on a busy link) costs one main-thread update per
+    /// batch instead of one per line. `minimumInterval` adds a short wait
+    /// before each batch to collect more lines.
+    static func stream(_ command: String, args: [String] = [], minimumInterval: TimeInterval = 0,
+                       onLines: @escaping ([String]) -> Void, onFinish: @escaping () -> Void) -> Process {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: command)
         task.arguments = args
@@ -101,52 +114,140 @@ enum Shell {
         task.standardOutput = pipe
         task.standardError  = pipe
 
-        // Buffer to accumulate partial line data between reads
-        var buffer = Data()
+        // The pipe reader and the exit handler run on different threads, so
+        // every piece of shared state lives behind one lock.
+        let state = StreamLineBuffer(minimumInterval: minimumInterval, onLines: onLines, onFinish: onFinish)
 
         pipe.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
-            guard !data.isEmpty else {
-                // EOF on the pipe — flush any remaining buffer content
-                if !buffer.isEmpty, let remaining = String(data: buffer, encoding: .utf8) {
-                    buffer.removeAll()
-                    DispatchQueue.main.async { onLine(remaining) }
-                }
+            if data.isEmpty {
                 handle.readabilityHandler = nil
-                return
+                state.endOfOutput()
+            } else {
+                state.append(data)
             }
-            buffer.append(data)
-            // Dispatch each complete line as it arrives
-            while let newlineRange = buffer.range(of: Data([0x0A])) { // 0x0A = '\n'
-                let lineData = buffer[buffer.startIndex..<newlineRange.lowerBound]
-                buffer.removeSubrange(buffer.startIndex...newlineRange.lowerBound)
-                if let line = String(data: lineData, encoding: .utf8), !line.isEmpty {
-                    DispatchQueue.main.async { onLine(line) }
+        }
+
+        let reader = pipe.fileHandleForReading
+        task.terminationHandler = { _ in
+            state.processExited()
+            // Normally the pipe reaches end-of-file right after the exit. If
+            // something else still holds it open, finish anyway after a
+            // moment so the tool never stays stuck on "running".
+            DispatchQueue.global().asyncAfter(deadline: .now() + 2) {
+                if state.needsEndOfOutput {
+                    reader.readabilityHandler = nil
+                    state.endOfOutput()
                 }
             }
         }
 
-        task.terminationHandler = { _ in
-            // Flush remaining buffer after process exits
-            if !buffer.isEmpty, let remaining = String(data: buffer, encoding: .utf8) {
-                buffer.removeAll()
-                DispatchQueue.main.async { onLine(remaining) }
-            }
-            DispatchQueue.main.async { onFinish() }
-        }
-
-        var launched = false
         do {
             try task.run()
-            launched = true
         } catch {
-            DispatchQueue.main.async { onFinish() }
-        }
-        if !launched {
-            // Return a sentinel — callers must guard isRunning before terminate()
-            return task
+            // Returned unlaunched; callers must guard isRunning before terminate()
+            pipe.fileHandleForReading.readabilityHandler = nil
+            state.endOfOutput()
+            state.processExited()
         }
         return task
+    }
+}
+
+/// The partial-line buffer behind `Shell.stream`. The pipe reader and the
+/// process-exit handler both touch it, from different threads, so all of
+/// its state is guarded by one lock. Lines go to the main thread in the
+/// order they were read, and the finish call always comes after the last
+/// line, once the output has ended and the process has exited.
+final class StreamLineBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var buffer = Data()
+    private var pending: [String] = []
+    private var deliveryScheduled = false
+    private var outputEnded = false
+    private var exited = false
+    private var finishPending = false
+    private var finishDelivered = false
+    private let minimumInterval: TimeInterval
+    private let onLines: ([String]) -> Void
+    private let onFinish: () -> Void
+
+    init(minimumInterval: TimeInterval = 0, onLines: @escaping ([String]) -> Void, onFinish: @escaping () -> Void) {
+        self.minimumInterval = minimumInterval
+        self.onLines = onLines
+        self.onFinish = onFinish
+    }
+
+    /// New bytes from the pipe: every complete line is queued for delivery.
+    func append(_ data: Data) {
+        lock.lock(); defer { lock.unlock() }
+        guard !outputEnded else { return }
+        buffer.append(data)
+        while let newline = buffer.range(of: Data([0x0A])) { // 0x0A = '\n'
+            let lineData = buffer[buffer.startIndex..<newline.lowerBound]
+            buffer.removeSubrange(buffer.startIndex...newline.lowerBound)
+            if let line = String(data: lineData, encoding: .utf8), !line.isEmpty {
+                pending.append(line)
+            }
+        }
+        scheduleDelivery()
+    }
+
+    /// The pipe hit end-of-file: a last line with no newline is delivered too.
+    func endOfOutput() {
+        lock.lock(); defer { lock.unlock() }
+        guard !outputEnded else { return }
+        outputEnded = true
+        if !buffer.isEmpty, let remaining = String(data: buffer, encoding: .utf8) {
+            pending.append(remaining)
+        }
+        buffer.removeAll()
+        if exited { finishPending = true }
+        scheduleDelivery()
+    }
+
+    func processExited() {
+        lock.lock(); defer { lock.unlock() }
+        guard !exited else { return }
+        exited = true
+        if outputEnded { finishPending = true }
+        scheduleDelivery()
+    }
+
+    /// The process has exited but the pipe hasn't ended yet.
+    var needsEndOfOutput: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return !outputEnded
+    }
+
+    /// Caller holds the lock.
+    private func scheduleDelivery() {
+        guard !deliveryScheduled, !pending.isEmpty || (finishPending && !finishDelivered) else { return }
+        deliveryScheduled = true
+        if minimumInterval > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + minimumInterval) { self.deliver() }
+        } else {
+            DispatchQueue.main.async { self.deliver() }
+        }
+    }
+
+    /// Runs on the main thread: hands over everything queued so far.
+    private func deliver() {
+        lock.lock()
+        let lines = pending
+        pending.removeAll()
+        let finish = finishPending && !finishDelivered
+        if finish { finishDelivered = true }
+        deliveryScheduled = false
+        lock.unlock()
+
+        if !lines.isEmpty { onLines(lines) }
+        if finish {
+            onFinish()
+        } else {
+            // Lines can arrive while onLines runs; pick them up next time
+            lock.lock(); scheduleDelivery(); lock.unlock()
+        }
     }
 }
 
@@ -174,6 +275,145 @@ enum RouteInfo {
     static func defaultInterface() -> String? { defaultIPv4().interface }
 }
 
+// MARK: - Interface counters (64-bit)
+
+/// One interface's counters, read from the kernel's 64-bit `if_data64`.
+struct InterfaceCounterReading: Equatable {
+    let name: String
+    let flags: UInt32
+    let mtu: Int
+    let traffic: InterfaceTrafficCounters
+
+    var isUp: Bool {
+        (flags & UInt32(IFF_UP)) != 0 && (flags & UInt32(IFF_RUNNING)) != 0
+    }
+}
+
+/// Traffic counters from `sysctl` NET_RT_IFLIST2. The `if_data` that
+/// `getifaddrs` returns holds 32-bit byte counts, which wrap every 4 GiB.
+/// Every live rate and total in SNAP reads its counters here.
+enum InterfaceCounters {
+    /// Every interface, in kernel index order. Empty if the sysctl fails.
+    static func readAll() -> [InterfaceCounterReading] {
+        var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0]
+        // The table can grow between the size query and the read, so retry.
+        for _ in 0..<3 {
+            var len = 0
+            guard sysctl(&mib, u_int(mib.count), nil, &len, nil, 0) == 0, len > 0 else { return [] }
+            len += 512
+            var buf = [UInt8](repeating: 0, count: len)
+            let rc = buf.withUnsafeMutableBytes { raw in
+                sysctl(&mib, u_int(mib.count), raw.baseAddress, &len, nil, 0)
+            }
+            if rc == 0 {
+                return buf.withUnsafeBytes { raw in
+                    parse(UnsafeRawBufferPointer(rebasing: raw[0..<min(len, raw.count)]))
+                }
+            }
+            if errno != ENOMEM { return [] }
+        }
+        return []
+    }
+
+    /// One interface's reading, or nil if it doesn't exist.
+    static func read(_ name: String) -> InterfaceCounterReading? {
+        readAll().first { $0.name == name }
+    }
+
+    /// Received and sent byte totals for one interface.
+    static func bytes(_ name: String) -> (rx: UInt64, tx: UInt64)? {
+        read(name).map { ($0.traffic.rxBytes, $0.traffic.txBytes) }
+    }
+
+    /// Bytes counted between two readings, or nil when the counter went
+    /// backwards. A 64-bit counter doesn't wrap in practice, so going
+    /// backwards means the interface's counters were reset.
+    static func delta(_ old: UInt64, _ new: UInt64) -> UInt64? {
+        new >= old ? new - old : nil
+    }
+
+    /// Parses a NET_RT_IFLIST2 buffer. Only RTM_IFINFO2 messages carry
+    /// counters. The interface name comes from the sockaddr_dl that follows
+    /// each message header.
+    static func parse(_ buf: UnsafeRawBufferPointer) -> [InterfaceCounterReading] {
+        let headerSize = MemoryLayout<if_msghdr2>.size
+        var out: [InterfaceCounterReading] = []
+        var offset = 0
+        while offset + 4 <= buf.count {
+            let msgLen = Int(buf.loadUnaligned(fromByteOffset: offset, as: UInt16.self))
+            guard msgLen > 0, offset + msgLen <= buf.count else { break }
+            defer { offset += msgLen }
+            let type = buf.load(fromByteOffset: offset + 3, as: UInt8.self)
+            guard Int32(type) == RTM_IFINFO2, msgLen >= headerSize else { continue }
+
+            let msg = buf.loadUnaligned(fromByteOffset: offset, as: if_msghdr2.self)
+            var name: String?
+            let sdl = offset + headerSize
+            let end = offset + msgLen
+            if (msg.ifm_addrs & RTA_IFP) != 0, sdl + 8 <= end {
+                let nameLen = Int(buf[sdl + 5])
+                if nameLen > 0, sdl + 8 + nameLen <= end {
+                    name = String(decoding: UnsafeRawBufferPointer(rebasing: buf[(sdl + 8)..<(sdl + 8 + nameLen)]),
+                                  as: UTF8.self)
+                }
+            }
+            if name == nil {
+                var nameBuf = [CChar](repeating: 0, count: Int(IF_NAMESIZE) + 1)
+                if if_indextoname(UInt32(msg.ifm_index), &nameBuf) != nil {
+                    name = String(cString: nameBuf)
+                }
+            }
+            guard let name, !name.isEmpty else { continue }
+
+            let d = msg.ifm_data
+            out.append(InterfaceCounterReading(
+                name: name,
+                flags: UInt32(bitPattern: msg.ifm_flags),
+                mtu: Int(d.ifi_mtu),
+                traffic: InterfaceTrafficCounters(
+                    rxBytes:   d.ifi_ibytes,
+                    txBytes:   d.ifi_obytes,
+                    rxPackets: d.ifi_ipackets,
+                    txPackets: d.ifi_opackets,
+                    rxErrors:  UInt32(clamping: d.ifi_ierrors),
+                    txErrors:  UInt32(clamping: d.ifi_oerrors),
+                    rxDropped: UInt32(clamping: d.ifi_iqdrops)
+                )
+            ))
+        }
+        return out
+    }
+}
+
+/// Turns successive counter readings into per-second rates for one
+/// interface at a time. A sample is skipped (nil) when there's nothing to
+/// compare against: the first reading, a change of interface, no time
+/// passed, or a counter that went backwards (a reset). A missing reading
+/// reads as 0 B/s.
+struct InterfaceRateTracker {
+    private(set) var interface: String?
+    private var last: (rx: UInt64, tx: UInt64, at: Date)?
+
+    mutating func reset() { last = nil }
+
+    mutating func rate(interface: String, counters: (rx: UInt64, tx: UInt64)?,
+                       at now: Date) -> (rx: Double, tx: Double)? {
+        let previous = self.interface == interface ? last : nil
+        self.interface = interface
+        guard let c = counters else {
+            last = nil
+            return (0, 0)
+        }
+        last = (c.rx, c.tx, now)
+        guard let p = previous else { return nil }
+        let elapsed = now.timeIntervalSince(p.at)
+        guard elapsed > 0,
+              let rx = InterfaceCounters.delta(p.rx, c.rx),
+              let tx = InterfaceCounters.delta(p.tx, c.tx) else { return nil }
+        return (Double(rx) / elapsed, Double(tx) / elapsed)
+    }
+}
+
 /// System DNS resolvers from `SCDynamicStore` instead of parsing
 /// `scutil --dns`. `State:/Network/Global/DNS`'s `ServerAddresses` is the
 /// effective global resolver list — the same set scutil reports.
@@ -186,6 +426,24 @@ enum DNSInfo {
         // De-dupe while preserving order.
         var seen = Set<String>()
         return servers.filter { seen.insert($0).inserted }
+    }
+}
+
+/// Checks a reply from the public-IP service (api.ipify.org). A captive
+/// portal, proxy or error page can answer instead, so only an HTTP 200 whose
+/// body is a bare IP address counts. Returns the address, or nil.
+enum PublicIPReply {
+    static func address(from data: Data, response: URLResponse?) -> String? {
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              data.count <= 64,
+              let text = String(data: data, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else { return nil }
+        var v4 = in_addr()
+        var v6 = in6_addr()
+        guard inet_pton(AF_INET, text, &v4) == 1 || inet_pton(AF_INET6, text, &v6) == 1
+        else { return nil }
+        return text
     }
 }
 
@@ -250,9 +508,10 @@ struct InterfaceInfo: Identifiable, Hashable {
     // Identity is the interface name. UUID-based identity made two
     // InterfaceInfo objects for the same interface (across refreshes)
     // unequal, which broke Table selection bindings.
+    // Equality and hashing are the synthesized ones over every field, not
+    // just the name: SwiftUI compares a view's inputs with ==, so a
+    // name-only == made it skip redrawing the detail cards after a refresh.
     var id: String { name }
-    static func == (lhs: InterfaceInfo, rhs: InterfaceInfo) -> Bool { lhs.name == rhs.name }
-    func hash(into hasher: inout Hasher) { hasher.combine(name) }
     var name: String
     var displayName: String
 
@@ -275,10 +534,39 @@ struct InterfaceInfo: Identifiable, Hashable {
     var traffic: InterfaceTrafficCounters? = nil
 }
 
+/// This Mac's host name, read without a network lookup.
+/// `ProcessInfo.processInfo.hostName` goes through NSHost, which does a
+/// reverse DNS lookup of every local address and waits for the answers, so
+/// on a network with slow or broken DNS it can stall the main thread. This
+/// reads the kernel's host name instead (what `hostname` prints), falling
+/// back to the Bonjour name from Sharing settings.
+enum LocalHostName {
+    static func current() -> String {
+        resolve(kernel: kernelHostName(),
+                bonjour: SCDynamicStoreCopyLocalHostName(nil) as String?)
+    }
+
+    /// Picks the name to show. A missing or "localhost" kernel name falls
+    /// back to the Bonjour name plus ".local".
+    static func resolve(kernel: String?, bonjour: String?) -> String {
+        let k = kernel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !k.isEmpty, k.lowercased() != "localhost" { return k }
+        let b = bonjour?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !b.isEmpty { return b.lowercased().hasSuffix(".local") ? b : b + ".local" }
+        return "localhost"
+    }
+
+    private static func kernelHostName() -> String? {
+        var buf = [CChar](repeating: 0, count: Int(MAXHOSTNAMELEN) + 1)
+        guard gethostname(&buf, buf.count - 1) == 0 else { return nil }
+        return String(cString: buf)
+    }
+}
+
 class NetworkInfoProvider: ObservableObject {
     @Published var interfaces: [InterfaceInfo] = []
     @Published var externalIP: String = "Fetching..."
-    @Published var hostname: String = ProcessInfo.processInfo.hostName
+    @Published var hostname: String = LocalHostName.current()
     /// Interface that carries the current default IPv4 route. The InfoView
     /// uses this to badge the active row in the sidebar.
     @Published var activeRouteInterface: String? = nil
@@ -310,42 +598,14 @@ class NetworkInfoProvider: ObservableObject {
     // counters; ifconfig fills in media speed/duplex/carrier (macOS doesn't
     // expose those in a single syscall short of SIOCGIFMEDIA ioctl).
 
-    /// Snapshot of just-traffic-counters for every interface. Cheap — pure
-    /// getifaddrs, no shell-outs. Use this for live per-second tickers
+    /// Snapshot of just-traffic-counters for every interface. Cheap, one
+    /// sysctl and no shell-outs. Use this for live per-second tickers
     /// where ifconfig / netstat data isn't needed.
     static func snapshotLive() -> [InterfaceLiveSnapshot] {
-        var out: [InterfaceLiveSnapshot] = []
-        var ifaddr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifaddr) == 0 else { return [] }
-        defer { freeifaddrs(ifaddr) }
-        var cur = ifaddr
-        while let c = cur {
-            defer { cur = c.pointee.ifa_next }
-            // ifa_addr is imported as implicitly-unwrapped but can be NULL
-            // for some PPP/tunnel pseudo-interfaces
-            guard let sa = c.pointee.ifa_addr else { continue }
-            let family = Int32(sa.pointee.sa_family)
-            guard family == AF_LINK else { continue }
-            guard let dataPtr = c.pointee.ifa_data else { continue }
-            let name = String(cString: c.pointee.ifa_name)
-            let d = dataPtr.assumingMemoryBound(to: if_data.self).pointee
-            let traffic = InterfaceTrafficCounters(
-                rxBytes:   UInt64(d.ifi_ibytes),
-                txBytes:   UInt64(d.ifi_obytes),
-                rxPackets: UInt64(d.ifi_ipackets),
-                txPackets: UInt64(d.ifi_opackets),
-                rxErrors:  d.ifi_ierrors,
-                txErrors:  d.ifi_oerrors,
-                rxDropped: d.ifi_iqdrops
-            )
-            let isUp = (c.pointee.ifa_flags & UInt32(IFF_UP)) != 0
-                    && (c.pointee.ifa_flags & UInt32(IFF_RUNNING)) != 0
-            out.append(InterfaceLiveSnapshot(
-                name: name, isUp: isUp,
-                traffic: traffic, mtu: Int(d.ifi_mtu)
-            ))
+        InterfaceCounters.readAll().map {
+            InterfaceLiveSnapshot(name: $0.name, isUp: $0.isUp,
+                                  traffic: $0.traffic, mtu: $0.mtu)
         }
-        return out
     }
 
     /// Full enumerator — `static` so other views (Interface Stats) can call
@@ -367,6 +627,8 @@ class NetworkInfoProvider: ObservableObject {
         }
         var acc: [String: Acc] = [:]
         var order: [String] = []   // insertion-ordered for stable display
+        let counters = Dictionary(InterfaceCounters.readAll().map { ($0.name, $0) },
+                                  uniquingKeysWith: { first, _ in first })
 
         var cur = ifaddr
         while let c = cur {
@@ -425,21 +687,10 @@ class NetworkInfoProvider: ObservableObject {
                     }
                     acc[name]!.mac = bytes.map { String(format: "%02x", $0) }.joined(separator: ":")
                 }
-                // if_data lives in ifa_data — MTU + counters. Some pseudo
-                // interfaces (utun, ipsec) leave ifa_data as a different
-                // struct; guard before reading.
-                if let dataPtr = c.pointee.ifa_data {
-                    let d = dataPtr.assumingMemoryBound(to: if_data.self).pointee
-                    acc[name]!.mtu = Int(d.ifi_mtu)
-                    acc[name]!.traffic = InterfaceTrafficCounters(
-                        rxBytes:   UInt64(d.ifi_ibytes),
-                        txBytes:   UInt64(d.ifi_obytes),
-                        rxPackets: UInt64(d.ifi_ipackets),
-                        txPackets: UInt64(d.ifi_opackets),
-                        rxErrors:  d.ifi_ierrors,
-                        txErrors:  d.ifi_oerrors,
-                        rxDropped: d.ifi_iqdrops
-                    )
+                // MTU and 64-bit counters come from the sysctl read above.
+                if let r = counters[name] {
+                    acc[name]!.mtu = r.mtu
+                    acc[name]!.traffic = r.traffic
                 }
             default:
                 break
@@ -655,8 +906,8 @@ class NetworkInfoProvider: ObservableObject {
     private func fetchExternalIP() async {
         guard let url = URL(string: "https://api.ipify.org") else { return }
         do {
-            let (data, _) = try await URLSession.shared.data(from: url)
-            externalIP = String(data: data, encoding: .utf8) ?? "Unknown"
+            let (data, response) = try await URLSession.shared.data(from: url)
+            externalIP = PublicIPReply.address(from: data, response: response) ?? "Unavailable"
         } catch {
             externalIP = "Unavailable"
         }
@@ -677,80 +928,148 @@ struct DHCPLeaseInfo: Hashable {
     let leaseExpires:     Date?
 }
 
+/// One `ipconfig getpacket <iface>` reply, parsed. Shared by the DHCP Lease
+/// tool and Network Info so both read the output the same way.
+struct DHCPPacket: Hashable {
+    var yiaddr:           String? = nil
+    var serverIdentifier: String? = nil
+    var router:           String? = nil
+    var subnetMask:       String? = nil
+    var domainName:       String? = nil
+    var dnsServers:       [String] = []
+    var leaseSeconds:     Int? = nil
+    var renewalSeconds:   Int? = nil
+    var rebindingSeconds: Int? = nil
+
+    /// Parses `ipconfig getpacket` output. Returns nil when the interface has
+    /// no lease. macOS then prints an error line such as
+    /// "ipconfig_get_packet(en4) failed: not found" or "... interface doesn't
+    /// exist" (older systems printed nothing, "<none>" or "not bound").
+    static func parse(_ raw: String) -> DHCPPacket? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        if trimmed.isEmpty
+            || trimmed == "<none>"
+            || lower.contains("not bound")
+            || lower.contains("no such")
+            || lower.contains("failed:") { return nil }
+
+        var p = DHCPPacket()
+        for line in trimmed.split(separator: "\n").map(String.init) {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            // Header lines look like "yiaddr = 192.0.2.10".
+            if p.yiaddr == nil, let v = headerValue(t, key: "yiaddr") {
+                p.yiaddr = v
+                continue
+            }
+            // Option lines look like "lease_time (uint32): 0x15180".
+            guard let (key, value) = optionLine(t) else { continue }
+            switch key {
+            case "server_identifier":       p.serverIdentifier = value.isEmpty ? nil : value
+            case "router":                  p.router = ipList(value).first
+            case "subnet_mask":             p.subnetMask = value.isEmpty ? nil : value
+            case "domain_name":             p.domainName = value.isEmpty ? nil : value
+            case "domain_name_server":      p.dnsServers = ipList(value)
+            case "lease_time":              p.leaseSeconds = seconds(value)
+            case "renewal_t1_time_value":   p.renewalSeconds = seconds(value)
+            case "rebinding_t2_time_value": p.rebindingSeconds = seconds(value)
+            default: break
+            }
+        }
+        // A reply with none of the useful fields isn't a lease.
+        if p.serverIdentifier == nil && p.router == nil && p.dnsServers.isEmpty && p.leaseSeconds == nil {
+            return nil
+        }
+        return p
+    }
+
+    /// Reads a time value. macOS prints these in hex ("0x15180"); older
+    /// output and other tools use plain decimal ("86400").
+    static func seconds(_ value: String) -> Int? {
+        guard let token = value.split(whereSeparator: { $0 == " " || $0 == "\t" }).first else { return nil }
+        if token.hasPrefix("0x") || token.hasPrefix("0X") {
+            return Int(token.dropFirst(2), radix: 16)
+        }
+        return Int(token)
+    }
+
+    /// Splits an address list such as "{192.0.2.1, 192.0.2.2}" into plain
+    /// addresses, dropping the curly braces macOS puts around it.
+    static func ipList(_ value: String) -> [String] {
+        value.replacingOccurrences(of: "{", with: "")
+            .replacingOccurrences(of: "}", with: "")
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
+    /// "key (type): value" to (key, value). The value may be empty.
+    private static func optionLine(_ t: String) -> (String, String)? {
+        guard let open = t.firstIndex(of: "("),
+              let close = t[open...].firstIndex(of: ")") else { return nil }
+        let after = t[t.index(after: close)...]
+        guard after.first == ":" else { return nil }
+        let key = t[..<open].trimmingCharacters(in: .whitespaces)
+        return (key, after.dropFirst().trimmingCharacters(in: .whitespaces))
+    }
+
+    /// "key = value" to value, or nil if the line is another key or empty.
+    private static func headerValue(_ t: String, key: String) -> String? {
+        guard t.hasPrefix(key), let eq = t.firstIndex(of: "=") else { return nil }
+        guard t[..<eq].trimmingCharacters(in: .whitespaces) == key else { return nil }
+        let v = t[t.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+        return v.isEmpty ? nil : v
+    }
+}
+
 enum DHCPHelper {
     /// Returns a parsed lease for `iface`, or nil if the interface isn't
     /// DHCP-bound (e.g. statically configured, loopback, VPN tunnel).
     static func fetchLease(iface: String) async -> DHCPLeaseInfo? {
         let raw = await Shell.run("/usr/sbin/ipconfig", args: ["getpacket", iface])
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty
-            || trimmed.lowercased().contains("not bound")
-            || trimmed == "<none>"
-            || trimmed.lowercased().contains("no such") { return nil }
-
-        var server, router, mask, domain: String?
-        var leaseT, renewT, rebindT: Int?
-        var dns: [String] = []
-
-        for line in trimmed.split(separator: "\n").map(String.init) {
-            let t = line.trimmingCharacters(in: .whitespaces)
-            if t.hasPrefix("server_identifier"),
-               let v = capture(t, after: ":") { server = v }
-            else if t.hasPrefix("router"),
-                    let v = capture(t, after: ":") {
-                router = v.components(separatedBy: ",").first?.trimmingCharacters(in: .whitespaces)
-            }
-            else if t.hasPrefix("subnet_mask"),
-                    let v = capture(t, after: ":") { mask = v }
-            else if t.hasPrefix("domain_name "),
-                    let v = capture(t, after: ":") { domain = v }
-            else if t.hasPrefix("domain_name_server"),
-                    let v = capture(t, after: ":") {
-                dns = v.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
-            }
-            else if t.hasPrefix("lease_time"),
-                    let v = capture(t, after: ":"),
-                    let n = parseSeconds(v) { leaseT = n }
-            else if t.hasPrefix("renewal_t1_time_value"),
-                    let v = capture(t, after: ":"),
-                    let n = parseSeconds(v) { renewT = n }
-            else if t.hasPrefix("rebinding_t2_time_value"),
-                    let v = capture(t, after: ":"),
-                    let n = parseSeconds(v) { rebindT = n }
-        }
-
-        // If we got no useful fields, treat as not-a-lease.
-        if server == nil && router == nil && dns.isEmpty && leaseT == nil { return nil }
-
-        // Expiry = lease file mtime + lease_time (best-effort)
-        var expires: Date? = nil
-        if let t = leaseT {
-            let leaseFile = "/var/db/dhcpclient/leases/\(iface).plist"
-            if let attrs = try? FileManager.default.attributesOfItem(atPath: leaseFile),
-               let date = attrs[.modificationDate] as? Date {
-                expires = date.addingTimeInterval(TimeInterval(t))
-            }
-        }
-
+        guard let p = DHCPPacket.parse(raw) else { return nil }
         return DHCPLeaseInfo(
-            serverIdentifier: server, router: router, subnetMask: mask,
-            leaseSeconds: leaseT, renewalSeconds: renewT, rebindingSeconds: rebindT,
-            dnsServers: dns, domainName: domain, leaseExpires: expires
+            serverIdentifier: p.serverIdentifier, router: p.router, subnetMask: p.subnetMask,
+            leaseSeconds: p.leaseSeconds, renewalSeconds: p.renewalSeconds, rebindingSeconds: p.rebindingSeconds,
+            dnsServers: p.dnsServers, domainName: p.domainName,
+            leaseExpires: leaseExpiry(iface: iface, leaseSeconds: p.leaseSeconds)
         )
     }
 
-    private static func capture(_ s: String, after sep: String) -> String? {
-        guard let range = s.range(of: sep) else { return nil }
-        let after = s[range.upperBound...].trimmingCharacters(in: .whitespaces)
-        // strip parens like "(ip): 1.2.3.4"
-        if let openParen = after.firstIndex(of: ")") {
-            return String(after[after.index(after: openParen)...]).trimmingCharacters(in: .whitespaces)
+    /// When the lease on `iface` runs out, from the system's DHCP state in
+    /// `SCDynamicStore` (readable without root, unlike the lease files in
+    /// /var/db/dhcpclient). Nil when macOS doesn't report it.
+    static func leaseExpiry(iface: String, leaseSeconds: Int?) -> Date? {
+        guard let store = SCDynamicStoreCreate(nil, "com.sevagbardakjian.snap.dhcp" as CFString, nil, nil),
+              let keys = SCDynamicStoreCopyKeyList(store, "State:/Network/Service/[^/]+/DHCP" as CFString) as? [String]
+        else { return nil }
+        for key in keys {
+            let service = String(key.dropLast("/DHCP".count))
+            let ipv4 = SCDynamicStoreCopyValue(store, "\(service)/IPv4" as CFString) as? [String: Any]
+            guard ipv4?["InterfaceName"] as? String == iface,
+                  let dhcp = SCDynamicStoreCopyValue(store, key as CFString) as? [String: Any]
+            else { continue }
+            return expiry(fromDHCPState: dhcp, leaseSeconds: leaseSeconds)
         }
-        return after.isEmpty ? nil : after
+        return nil
     }
 
-    private static func parseSeconds(_ v: String) -> Int? {
-        v.split(whereSeparator: { !$0.isNumber }).last.flatMap { Int($0) }
+    /// Picks the expiry out of a service's DHCP state: the reported
+    /// expiration time, or else the start time plus the lease length.
+    static func expiry(fromDHCPState dhcp: [String: Any], leaseSeconds: Int?) -> Date? {
+        if let end = dhcp["LeaseExpirationTime"] as? Date { return end }
+        if let start = dhcp["LeaseStartTime"] as? Date, let t = leaseSeconds {
+            return start.addingTimeInterval(TimeInterval(t))
+        }
+        return nil
+    }
+
+    /// Which lease the DHCP Lease tool shows: keep the current pick if it
+    /// still has a lease, else the primary interface's, else the first one.
+    static func leaseToShow(current: String?, available: [String], primary: String?) -> String? {
+        if let c = current, available.contains(c) { return c }
+        if let p = primary, available.contains(p) { return p }
+        return available.first
     }
 }
 
@@ -963,9 +1282,17 @@ class WakeOnLANSender {
         return addr
     }
 
+    /// An IPv4 address a magic packet can be sent to. 0.0.0.0 (and the rest
+    /// of 0.0.0.0/8) means "this host" and isn't a destination: the send
+    /// went through without error but never reached the device.
+    static func parseBroadcast(_ text: String) -> in_addr? {
+        guard let addr = parseIPv4(text), UInt32(bigEndian: addr.s_addr) >> 24 != 0 else { return nil }
+        return addr
+    }
+
     static func send(mac: String, broadcastIP: String = "255.255.255.255", port: UInt16 = 9) -> SendResult {
         guard let macBytes = macBytes(mac) else { return .invalidMAC }
-        guard let target = parseIPv4(broadcastIP), port > 0 else { return .invalidAddress }
+        guard let target = parseBroadcast(broadcastIP), port > 0 else { return .invalidAddress }
 
         // Magic packet: 6x 0xFF + 16x MAC
         var magic = [UInt8](repeating: 0xFF, count: 6)
@@ -1010,7 +1337,7 @@ enum WithheldLists {
         !output.split(separator: "\n").contains { $0.contains(" at ") }
     }
 
-    static let arpMessage = "macOS didn't give SNAP its ARP table (the devices this Mac has talked to on your network), so there's nothing to list. In Terminal, arp -an still shows it."
+    static let arpMessage = "macOS didn't give SNAP its ARP table (the devices this Mac has talked to on your network), and SNAP couldn't read it another way, so there's nothing to list. Sweeping won't change this. In Terminal, arp -an still shows it."
     static let macNote = "macOS didn't share MAC addresses with SNAP, so vendor names that come from them are missing. In Terminal, arp -an still shows them."
     static let connectionsLimitedNote = "macOS didn't give SNAP the full connection list, so this shows connections of apps running as you. System connections (owned by root) and recently closed ones aren't included."
     static let connectionsMessage = "macOS didn't give SNAP the connection list, and SNAP couldn't read it another way. In Terminal, netstat -an still shows it."
@@ -1018,9 +1345,25 @@ enum WithheldLists {
     /// `arp` with `args`. When SNAP's own run comes back empty on a network
     /// (macOS withheld the table), it's asked again through launchd.
     static func arp(_ args: [String], timeout: TimeInterval = 60) async -> String {
-        let direct = await Shell.run("/usr/sbin/arp", args: args, timeout: timeout)
-        guard arpIsEmpty(direct), RouteInfo.defaultGateway() != nil else { return direct }
-        return await Shell.runViaLaunchd("/usr/sbin/arp", args: args) ?? direct
+        await arp(args, timeout: timeout,
+                  onNetwork: { RouteInfo.defaultGateway() != nil },
+                  run: { a, t in await Shell.run("/usr/sbin/arp", args: a, timeout: t) },
+                  viaLaunchd: { a in await Shell.runViaLaunchd("/usr/sbin/arp", args: a) })
+    }
+
+    /// The same, with the commands passed in (tests use fakes).
+    static func arp(_ args: [String], timeout: TimeInterval,
+                    onNetwork: () -> Bool,
+                    run: (_ args: [String], _ timeout: TimeInterval) async -> String,
+                    viaLaunchd: (_ args: [String]) async -> String?) async -> String {
+        let direct = await run(args, timeout)
+        guard arpIsEmpty(direct), onNetwork() else { return direct }
+        // Looking up one address that isn't in the cache also prints no
+        // entry. If the whole table has entries, macOS shared it and the
+        // miss is real, so there's no need to ask launchd.
+        let wholeTable = args.contains { $0.hasPrefix("-") && $0.contains("a") }
+        if !wholeTable, !arpIsEmpty(await run(["-an"], min(timeout, 5))) { return direct }
+        return await viaLaunchd(args) ?? direct
     }
 }
 
@@ -1043,12 +1386,18 @@ extension Shell {
     /// exits, so the job removes itself as its last step. That way it can't
     /// keep running even if SNAP quits mid-way; SNAP also removes it after.
     /// Paths are passed as arguments to the script, never pasted into it.
-    static func runViaLaunchd(_ command: String, args: [String], timeout: TimeInterval = 5) async -> String? {
+    /// `jobID` names the job (`com.sevagbardakjian.snap.list.<jobID>`);
+    /// tests pass their own to check that exact job is gone afterwards.
+    static func runViaLaunchd(_ command: String, args: [String], timeout: TimeInterval = 5,
+                              jobID: String = UUID().uuidString) async -> String? {
         guard launchdCommands.contains(command) else { return nil }
-        let id = UUID().uuidString
+        let tmp = FileManager.default.temporaryDirectory
+        // A run cut short (SNAP quit mid-way, or the job outlived its
+        // removal) can leave its output behind; clear old ones first
+        removeStaleLaunchdOutput(in: tmp)
+        let id = jobID
         let label = "com.sevagbardakjian.snap.list.\(id)"
-        let out = FileManager.default.temporaryDirectory
-            .appendingPathComponent("snap-list-\(id).txt").path
+        let out = tmp.appendingPathComponent("snap-list-\(id).txt").path
         let script = #"label="$1"; out="$2"; shift 2; "$@" > "$out.tmp" 2>&1; /bin/mv "$out.tmp" "$out"; exec /bin/launchctl remove "$label""#
         defer {
             try? FileManager.default.removeItem(atPath: out)
@@ -1066,5 +1415,18 @@ extension Shell {
         // Normally already gone (the job removes itself); harmless if so
         _ = await Shell.run("/bin/launchctl", args: ["remove", label], timeout: 5)
         return try? String(contentsOfFile: out, encoding: .utf8)
+    }
+
+    /// Deletes `runViaLaunchd` output files in `dir` older than `age`.
+    /// Any run still going is far younger than that.
+    static func removeStaleLaunchdOutput(in dir: URL, olderThan age: TimeInterval = 120, now: Date = Date()) {
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else { return }
+        for name in names where name.hasPrefix("snap-list-") && (name.hasSuffix(".txt") || name.hasSuffix(".txt.tmp")) {
+            let path = dir.appendingPathComponent(name).path
+            guard let modified = (try? fm.attributesOfItem(atPath: path))?[.modificationDate] as? Date,
+                  now.timeIntervalSince(modified) > age else { continue }
+            try? fm.removeItem(atPath: path)
+        }
     }
 }

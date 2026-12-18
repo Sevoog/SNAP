@@ -29,7 +29,7 @@ final class PreferenceMigrationTests: XCTestCase {
         defaults.set(layout, forKey: "com.bardaklabs.snap.dashboardLayout.v1")
         defaults.set(true, forKey: "com.bardaklabs.snap.didOnboard.v1")
         defaults.set(["1.1.1.1", "github.com"], forKey: "com.bardaklabs.snap.history.v1.ping")
-        defaults.set("keep me", forKey: "snap_iperf_history")
+        defaults.set("keep me", forKey: "someOtherApp.setting")
 
         XCTAssertEqual(PreferenceMigration.run(defaults), 4)
 
@@ -39,7 +39,7 @@ final class PreferenceMigrationTests: XCTestCase {
         XCTAssertEqual(defaults.stringArray(forKey: "com.sevagbardakjian.snap.history.v1.ping"), ["1.1.1.1", "github.com"])
         XCTAssertNil(defaults.object(forKey: "com.bardaklabs.snap.theme.v1"))
         XCTAssertNil(defaults.object(forKey: "com.bardaklabs.snap.history.v1.ping"))
-        XCTAssertEqual(defaults.string(forKey: "snap_iperf_history"), "keep me")   // other keys untouched
+        XCTAssertEqual(defaults.string(forKey: "someOtherApp.setting"), "keep me")   // other keys untouched
     }
 
     /// A value already under the new name (set by 1.5.9) wins; the stale old copy goes.
@@ -56,7 +56,12 @@ final class PreferenceMigrationTests: XCTestCase {
     /// left reading a name the migration just emptied.
     func test_appKeys_useTheNewPrefix() {
         let keys = [SNMPCommunityStore.Backend.rememberedHostsKey, SNMPCommunityStore.Backend.boardHostKey,
-                    SNMPBoardWatchEnvironment.targetKey]
+                    SNMPBoardWatchEnvironment.targetKey,
+                    // Moved from names without a prefix in 1.6.0 (see SettingsTests).
+                    AlertManager.Keys.thresholds, AlertManager.Keys.notificationsEnabled,
+                    NetworkMapModel.lastScanKey, SpeedTestHistoryStore.defaultKey, IperfHistoryStore.defaultKey,
+                    UniFiSettings.hostKey, UniFiSettings.userKey, UniFiSettings.rememberKey, UniFiCertPins.key,
+                    BandwidthRetention.key, SettingsPane.key, ToolHistory.prefix]
         for k in keys { XCTAssertTrue(k.hasPrefix(PreferenceMigration.newPrefix), k) }
     }
 }

@@ -37,6 +37,19 @@ struct FingerprintView: View {
     @State private var classification = FingerprintClassification()
     @State private var snmpCommunity = "public"
     @State private var probeSNMP = true
+    /// Why the last run found nothing (or nothing answered), shown in the
+    /// results pane. nil while running and after a run that found something.
+    @State private var notice: String?
+    /// The host the shown results came from (the field may have been
+    /// edited since), for the Copy and Export header
+    @State private var fingerprinted = ""
+    /// The running checks, so Stop can end them
+    @State private var runTask: Task<Void, Never>?
+    /// Identifies the current run; Stop and a new run change it, so an
+    /// older run's results are dropped
+    @State private var runID = UUID()
+
+    private var trimmedHost: String { host.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -70,11 +83,19 @@ struct FingerprintView: View {
 
             HSplitView {
                 VStack(alignment: .leading, spacing: 16) {
-                    if results.isEmpty {
+                    if results.isEmpty, let notice {
+                        EmptyStateView(title: "No Results", systemImage: "exclamationmark.triangle", description: notice)
+                    } else if results.isEmpty {
                         EmptyStateView(title: "No Data", systemImage: "person.badge.key", description: "Enter a host to fingerprint")
                     } else {
                         ScrollView {
                             VStack(alignment: .leading, spacing: 12) {
+                                if let notice {
+                                    Label(notice, systemImage: "exclamationmark.triangle")
+                                        .font(.subheadline)
+                                        .foregroundStyle(NS.amber)
+                                    Divider()
+                                }
                                 ForEach(Array(results.keys.sorted()), id: \.self) { key in
                                     fingerprintRow(key: key, value: results[key] ?? "")
                                     Divider()
@@ -108,7 +129,7 @@ struct FingerprintView: View {
     private var hostField: some View {
         TextField("Hostname or IP", text: $host)
             .textFieldStyle(.roundedBorder)
-            .onSubmit { if !host.isEmpty && !isRunning { startFingerprint() } }
+            .onSubmit { if !trimmedHost.isEmpty && !isRunning { startFingerprint() } }
     }
 
     private var snmpOptions: some View {
@@ -117,7 +138,7 @@ struct FingerprintView: View {
                 .toggleStyle(.checkbox)
                 .fixedSize()
             if probeSNMP {
-                TextField("community", text: $snmpCommunity)
+                SecureField("community", text: $snmpCommunity)
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 100)
             }
@@ -128,7 +149,7 @@ struct FingerprintView: View {
     private var fingerprintActions: some View {
         if !results.isEmpty {
             ToolActionBar("Fingerprint", text: {
-                var s = "Fingerprint — \(host)\n"
+                var s = "Fingerprint of \(fingerprinted)\n"
                 if !classification.isEmpty { s += "Identified: \(classification.displayLine)\n" }
                 s += "\n" + results.keys.sorted().map { "\($0): \(results[$0] ?? "")" }.joined(separator: "\n")
                 return s
@@ -139,10 +160,12 @@ struct FingerprintView: View {
             ProgressView().controlSize(.small)
             Text("Fingerprinting...").font(.caption).foregroundStyle(.secondary)
                 .fixedSize()
+            Button("Stop") { stopFingerprint() }
+                .fixedSize()
         } else {
             Button("Fingerprint") { startFingerprint() }
                 .buttonStyle(.borderedProminent)
-                .disabled(host.isEmpty)
+                .disabled(trimmedHost.isEmpty)
                 .keyboardShortcut(.return)
                 .fixedSize()
         }
@@ -167,45 +190,73 @@ struct FingerprintView: View {
     }
 
     private func startFingerprint() {
+        // A stray space made every probe fail
+        let target = trimmedHost
+        guard !target.isEmpty, !isRunning else { return }
         results = [:]
         log = ""
+        notice = nil
         isRunning = true
         classification = FingerprintClassification()
-        let target = host
+        fingerprinted = target
         let useSNMP = probeSNMP
         let community = snmpCommunity.isEmpty ? "public" : snmpCommunity
+        let run = UUID()
+        runID = run
 
-        Task {
+        runTask = Task {
             var gathered: [String: String] = [:]
             var logLines = ""
+            /// Shows the log so far (it used to appear only at the very end)
+            /// and tells the caller to stop when this run was stopped or replaced.
+            func stillCurrent(_ text: String) async -> Bool {
+                await MainActor.run {
+                    guard runID == run, !Task.isCancelled else { return false }
+                    log = text
+                    return true
+                }
+            }
 
-            // DNS — native UDP/53 via DNSWire (was three `/usr/bin/dig` shell-outs).
+            // DNS through this Mac's own resolver, the same one the probes
+            // below use, so local names work and an IP gets its reverse name.
             logLines += "→ Resolving \(target)...\n"
-            let resolver = "1.1.1.1"
 
-            let ips: [String] = (try? DNSWire.query(server: resolver, name: target, type: .a))?
-                .answers.filter { $0.type == "A" }.map(\.value) ?? []
-            if let firstIP = ips.first {
+            // The lookups block, and this Task runs on the main actor, so do
+            // them on a background thread
+            let dns = await Task.detached(priority: .userInitiated) {
+                Self.dnsLookups(target: target)
+            }.value
+            if let firstIP = dns.ipv4.first {
                 gathered["IPv4 Address"] = firstIP
                 logLines += "  IPv4: \(firstIP)\n"
             }
-            if let v6 = (try? DNSWire.query(server: resolver, name: target, type: .aaaa))?
-                .answers.first(where: { $0.type == "AAAA" })?.value {
+            if let v6 = dns.ipv6 {
                 gathered["IPv6 Address"] = v6
             }
+            if let ptr = dns.ptr {
+                gathered["Reverse DNS"] = ptr
+                logLines += "  Reverse DNS: \(ptr)\n"
+            }
 
-            // Reverse DNS — build the in-addr.arpa name and query PTR.
-            if let ip = ips.first {
-                let arpa = ip.split(separator: ".").reversed().joined(separator: ".") + ".in-addr.arpa"
-                if let ptr = (try? DNSWire.query(server: resolver, name: arpa, type: .ptr))?
-                    .answers.first(where: { $0.type == "PTR" })?.value {
-                    gathered["Reverse DNS"] = ptr
-                    logLines += "  Reverse DNS: \(ptr)\n"
+            // A name that doesn't resolve can't be probed: every check below
+            // would fail the same way, about 25 s later
+            if let code = dns.failureCode {
+                let offline = await Task.detached(priority: .userInitiated) { DashLookup.isOffline() }.value
+                let message = Self.lookupFailureText(host: target, failure: DashLookup.failure(code: code, offline: offline))
+                logLines += "✗ \(message)\n"
+                await MainActor.run {
+                    guard runID == run else { return }
+                    notice = message
+                    log = logLines
+                    isRunning = false
+                    runTask = nil
                 }
+                return
             }
 
             // HTTP banner
             logLines += "→ HTTP probe...\n"
+            guard await stillCurrent(logLines) else { return }
             if let url = URL(string: "http://\(target)") {
                 var req = URLRequest(url: url)
                 req.timeoutInterval = 5
@@ -223,6 +274,7 @@ struct FingerprintView: View {
             }
 
             // HTTPS banner
+            guard await stillCurrent(logLines) else { return }
             if let url = URL(string: "https://\(target)") {
                 var req = URLRequest(url: url)
                 req.timeoutInterval = 5
@@ -234,6 +286,7 @@ struct FingerprintView: View {
 
             // SSH banner (port 22)
             logLines += "→ SSH banner check...\n"
+            guard await stillCurrent(logLines) else { return }
             let sshBanner = await readBanner(host: target, port: 22)
             if !sshBanner.isEmpty {
                 gathered["SSH Banner"] = sshBanner
@@ -241,23 +294,22 @@ struct FingerprintView: View {
             }
 
             // FTP banner
+            guard await stillCurrent(logLines) else { return }
             let ftpBanner = await readBanner(host: target, port: 21)
             if !ftpBanner.isEmpty { gathered["FTP Banner"] = ftpBanner }
 
             // SMTP banner
+            guard await stillCurrent(logLines) else { return }
             let smtpBanner = await readBanner(host: target, port: 25)
             if !smtpBanner.isEmpty { gathered["SMTP Banner"] = smtpBanner }
 
             // TTL-based OS hint
-            let pingOut = await Shell.run("/sbin/ping", args: ["-c", "1", "-t", "1", target])
-            if let ttlRange = pingOut.range(of: "ttl=") {
-                let sub = String(pingOut[ttlRange.upperBound...]); let ttlStr = sub.prefix(3)
-                if let ttl = Int(ttlStr) {
-                    let osHint = ttl <= 64 ? "Linux/Unix/macOS (TTL≤64)" :
-                                 ttl <= 128 ? "Windows (TTL≤128)" : "Network device (TTL>128)"
-                    gathered["OS Guess (TTL)"] = "\(osHint) [TTL=\(ttl)]"
-                    logLines += "  TTL=\(ttl) → \(osHint)\n"
-                }
+            guard await stillCurrent(logLines) else { return }
+            let pingOut = await Shell.run("/sbin/ping", args: ["-c", "1", "-t", "1", target], stopsOnCancel: true)
+            if let ttl = Self.ttl(fromPing: pingOut) {
+                let osHint = Self.osHint(ttl: ttl)
+                gathered["OS Guess (TTL)"] = "\(osHint) [TTL=\(ttl)]"
+                logLines += "  TTL=\(ttl) → \(osHint)\n"
             }
 
             // SNMP probe (v1.3) — sysDescr + sysObjectID with the provided
@@ -267,6 +319,7 @@ struct FingerprintView: View {
                 // Name the community only as default or custom: the log is
                 // copied and exported, and the community is a password.
                 logLines += "→ SNMP probe (\(community == "public" ? "default community" : "custom community"))...\n"
+                guard await stillCurrent(logLines) else { return }
                 let client = SNMPClient(host: target,
                                         community: community,
                                         version: .v2c,
@@ -293,6 +346,8 @@ struct FingerprintView: View {
                 }
             }
 
+            guard await stillCurrent(logLines) else { return }
+
             // Vendor classification — fuse SSH banner, HTTP Server header,
             // SNMP sysDescr/sysObjectID, and (when available) OUI into a
             // single best-guess role+vendor verdict.
@@ -302,13 +357,125 @@ struct FingerprintView: View {
                 logLines += "→ Classified: \(verdict.displayLine)\n"
             }
 
-            logLines += "✓ Fingerprint complete.\n"
+            let silent = Self.nothingAnswered(gathered)
+            let message = silent ? Self.noAnswerText(host: target) : nil
+            logLines += message.map { "✗ \($0)\n" } ?? "✓ Fingerprint complete.\n"
             await MainActor.run {
+                guard runID == run else { return }
                 results = gathered
                 log = logLines
                 classification = verdict
+                notice = message
                 isRunning = false
+                runTask = nil
             }
+        }
+    }
+
+    /// Ends the run. The checks already in flight are abandoned and their
+    /// results dropped; the log shows how far it got.
+    private func stopFingerprint() {
+        runID = UUID()
+        runTask?.cancel()
+        runTask = nil
+        isRunning = false
+        log += (log.isEmpty || log.hasSuffix("\n") ? "" : "\n") + "Stopped.\n"
+        notice = "Stopped before the checks finished."
+    }
+
+    struct DNSFindings: Equatable {
+        var ipv4: [String] = []
+        var ipv6: String?
+        var ptr: String?
+        /// getaddrinfo's error when a name resolved to no address at all.
+        /// nil for an IP address, which is never looked up as a name.
+        var failureCode: Int32?
+    }
+
+    /// Addresses and reverse name for `target`, through this Mac's own
+    /// resolver. An IP address is used as is and gets a PTR lookup. Blocking,
+    /// so call it off the main actor. `resolve` and `reverse` are swappable
+    /// for tests.
+    nonisolated static func dnsLookups(
+        target: String,
+        resolve: (String, Int32) -> (code: Int32, addresses: [String]) = { DashLookup.resolve($0, family: $1) },
+        reverse: (String) -> String? = FingerprintView.reverseLookup
+    ) -> DNSFindings {
+        var found = DNSFindings()
+        if isIPv4Literal(target) {
+            found.ipv4 = [target]
+        } else if isIPv6Literal(target) {
+            found.ipv6 = target
+        } else {
+            let v4 = resolve(target, AF_INET)
+            let v6 = resolve(target, AF_INET6)
+            var seen = Set<String>()
+            found.ipv4 = v4.addresses.filter { seen.insert($0).inserted }
+            found.ipv6 = v6.addresses.first { !$0.lowercased().hasPrefix("::ffff:") }
+            if found.ipv4.isEmpty && found.ipv6 == nil {
+                found.failureCode = v4.code != 0 ? v4.code : (v6.code != 0 ? v6.code : EAI_NONAME)
+                return found
+            }
+        }
+        if let ip = found.ipv4.first ?? found.ipv6 {
+            found.ptr = reverse(ip)
+        }
+        return found
+    }
+
+    nonisolated static func isIPv4Literal(_ s: String) -> Bool {
+        var a = in_addr()
+        return inet_pton(AF_INET, s, &a) == 1
+    }
+
+    nonisolated static func isIPv6Literal(_ s: String) -> Bool {
+        var a = in6_addr()
+        return inet_pton(AF_INET6, s, &a) == 1
+    }
+
+    /// The PTR name for an IP address via the system resolver, or nil.
+    nonisolated static func reverseLookup(_ ip: String) -> String? {
+        var hints = addrinfo(ai_flags: AI_NUMERICHOST, ai_family: AF_UNSPEC,
+                             ai_socktype: SOCK_STREAM, ai_protocol: 0,
+                             ai_addrlen: 0, ai_canonname: nil, ai_addr: nil, ai_next: nil)
+        var info: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(ip, nil, &hints, &info) == 0, let node = info else { return nil }
+        defer { freeaddrinfo(node) }
+        var buf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+        let rc = getnameinfo(node.pointee.ai_addr, node.pointee.ai_addrlen,
+                             &buf, socklen_t(buf.count), nil, 0, NI_NAMEREQD)
+        return rc == 0 ? String(cString: buf) : nil
+    }
+
+    /// The TTL from one line of `ping` output ("... ttl=57 time=..."). Reads
+    /// the digits only: a fixed three characters took the space after a
+    /// two-digit TTL, so every TTL under 100 was lost.
+    nonisolated static func ttl(fromPing output: String) -> Int? {
+        guard let r = output.range(of: "ttl=") else { return nil }
+        return Int(String(output[r.upperBound...].prefix(while: { $0.isASCII && $0.isNumber })))
+    }
+
+    nonisolated static func osHint(ttl: Int) -> String {
+        ttl <= 64 ? "Linux/Unix/macOS (TTL≤64)" :
+        ttl <= 128 ? "Windows (TTL≤128)" : "Network device (TTL>128)"
+    }
+
+    /// Rows that come from SNAP's own lookups rather than from the host.
+    nonisolated static let lookupKeys: Set<String> = ["IPv4 Address", "IPv6 Address", "Reverse DNS"]
+
+    /// True when no probe got an answer from the host.
+    nonisolated static func nothingAnswered(_ gathered: [String: String]) -> Bool {
+        gathered.keys.allSatisfy { lookupKeys.contains($0) }
+    }
+
+    nonisolated static func noAnswerText(host: String) -> String {
+        "\(host) didn't answer any of the checks. It may be offline, or a firewall may be blocking them."
+    }
+
+    nonisolated static func lookupFailureText(host: String, failure: DashLookup.Failure) -> String {
+        switch failure {
+        case .offline:  return "Couldn't look up \(host). Check that this Mac is online, then try again."
+        case .notFound: return "Couldn't find \(host). Check the spelling."
         }
     }
 

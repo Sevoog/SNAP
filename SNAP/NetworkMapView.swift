@@ -126,6 +126,8 @@ final class NetworkMapModel: ObservableObject {
 
     /// Addresses for the scan in progress, fixed when it starts.
     private var scanTargets: [String] = []
+    /// The same addresses as a set, for checking what other sources report.
+    private var scanTargetSet: Set<String> = []
     /// The scan in progress, so Stop can cancel it. Every stage checks
     /// cancellation, and a cancelled scan writes nothing more.
     private var scanTask: Task<Void, Never>?
@@ -197,7 +199,7 @@ final class NetworkMapModel: ObservableObject {
     func scan() {
         guard !isScanning else { return }
         guard case .success(let range) = scanRange else { return }
-        scanTargets = range.addresses()
+        startFresh(targets: range.addresses())
         isScanning = true
         progress = 0
         phase = .arp
@@ -244,6 +246,19 @@ final class NetworkMapModel: ObservableObject {
         }
     }
 
+    /// Each scan starts from a clean slate. Rows kept from the last scan
+    /// left offline devices showing "Online", kept an old device's name on
+    /// a reassigned IP, and piled up signals on every rescan. Nothing on a
+    /// row is entered by the user, so nothing needs to carry over. The
+    /// saved last scan is replaced only when this scan finishes.
+    func startFresh(targets: [String]) {
+        scanTargets = targets
+        scanTargetSet = Set(targets)
+        devices = []
+        gatewayIP = nil
+        selfIP = nil
+    }
+
     /// Stop button: ends the scan and keeps the devices found so far. The
     /// partial result isn't saved, so the last full scan is what reopens.
     func stopScan() {
@@ -261,16 +276,7 @@ final class NetworkMapModel: ObservableObject {
     private func loadARP() async {
         let out = await WithheldLists.arp(["-an"])
         macsWithheld = RouteInfo.defaultGateway() != nil && WithheldLists.arpIsEmpty(out)
-        for line in out.split(separator: "\n").map(String.init) {
-            guard let ipOpen = line.firstIndex(of: "("),
-                  let ipClose = line.firstIndex(of: ")"),
-                  let atRange = line.range(of: " at ")
-            else { continue }
-            let ip = String(line[line.index(after: ipOpen)..<ipClose])
-            let rest = line[atRange.upperBound...]
-            let mac = rest.split(separator: " ").first.map(String.init) ?? ""
-            guard mac != "(incomplete)", !mac.isEmpty else { continue }
-
+        for (ip, mac) in Self.arpEntries(out, inScan: scanTargetSet) {
             var dev = devices.first { $0.ip == ip } ?? NetworkDevice(id: ip, ip: ip)
             dev.mac = mac
             if let hint = OUIDatabase.roleHint(mac) {
@@ -280,6 +286,29 @@ final class NetworkMapModel: ObservableObject {
             dev.status = .arpOnly
             upsert(dev)
         }
+    }
+
+    /// The `arp -an` entries a scan adds: addresses inside the scanned
+    /// range only, MACs padded to two digits per byte, and no broadcast or
+    /// multicast entries (they name no one device).
+    nonisolated static func arpEntries(_ out: String, inScan targets: Set<String>) -> [(ip: String, mac: String)] {
+        var result: [(ip: String, mac: String)] = []
+        for line in out.split(separator: "\n").map(String.init) {
+            guard let ipOpen = line.firstIndex(of: "("),
+                  let ipClose = line.firstIndex(of: ")"),
+                  let atRange = line.range(of: " at ")
+            else { continue }
+            let ip = String(line[line.index(after: ipOpen)..<ipClose])
+            let rest = line[atRange.upperBound...]
+            let raw = rest.split(separator: " ").first.map(String.init) ?? ""
+            guard raw != "(incomplete)", !raw.isEmpty else { continue }
+            guard targets.contains(ip) else { continue }
+            // 224.0.0.0 and up is multicast, reserved, or the broadcast address.
+            if let a = ScanRange.address(ip), a >= 0xE000_0000 { continue }
+            if let b = SNMPWhereIs.parseMAC(raw), SNMPWhereIs.isMulticast(b) { continue }
+            result.append((ip, OUIDatabase.paddedMAC(raw) ?? raw))
+        }
+        return result
     }
 
     // MARK: Stage 1a — Ping sweep
@@ -382,8 +411,10 @@ final class NetworkMapModel: ObservableObject {
 
     // MARK: Stage 1b — LAN sweep results merge
 
-    private func applyLANSweep(_ res: DeviceIdentifierResult) {
-        for (ip, signals) in res.perIP {
+    func applyLANSweep(_ res: DeviceIdentifierResult) {
+        // mDNS, SSDP and UBNT broadcasts answer from the whole LAN; keep
+        // only the addresses this scan covers.
+        for (ip, signals) in res.perIP where scanTargetSet.contains(ip) {
             var dev = devices.first { $0.ip == ip } ?? NetworkDevice(id: ip, ip: ip)
             // mDNS/SSDP responses confirm the device is online even if our
             // ping was filtered (common on iOS devices and Sonos)
@@ -396,20 +427,31 @@ final class NetworkMapModel: ObservableObject {
 
     // MARK: Stage 2 — per-device probes
 
+    /// How many devices are probed at once. Each one holds a NetBIOS and a
+    /// UBNT socket, an HTTP connection and a blocking reverse-DNS lookup.
+    /// Starting every live device at once could use up the app's 256 open
+    /// files on a big network and tie up the system's worker threads, and
+    /// the probes that failed would leave devices unidentified.
+    nonisolated static let perDeviceProbeLimit = 20
+
     private func perDeviceProbes() async {
-        let targets = devices.filter { $0.status == .alive }
+        let targets = devices.filter { $0.status == .alive }.map(\.ip)
         let total = max(1, targets.count)
         var done = 0
         await withTaskGroup(of: (String, [IdentitySignal]).self) { group in
-            for dev in targets {
-                let ip = dev.ip
+            var next = 0
+            func enqueue() {
+                let ip = targets[next]
+                next += 1
                 group.addTask {
                     let sigs = await DeviceIdentifier.probeOne(ip: ip)
                     return (ip, sigs)
                 }
             }
+            while next < min(Self.perDeviceProbeLimit, targets.count) { enqueue() }
             for await (ip, sigs) in group {
                 if Task.isCancelled { group.cancelAll(); break }
+                if next < targets.count { enqueue() }
                 if var d = devices.first(where: { $0.ip == ip }) {
                     for s in sigs { d.identity.merge(s) }
                     upsert(d)
@@ -479,7 +521,18 @@ final class NetworkMapModel: ObservableObject {
 
     // MARK: Persistence (last scan)
 
-    private static let lastScanKey = "snap.networkMap.lastScan.v1"
+    /// Before 1.6.0 this was "snap.networkMap.lastScan.v1"; PreferenceMigration moves it.
+    nonisolated static let lastScanKey = "com.sevagbardakjian.snap.networkMap.lastScan.v1"
+
+    /// How many devices the saved scan holds and when it ran, or nil when
+    /// there's no saved scan. For Settings > History & Data.
+    nonisolated static func savedScanSummary(_ defaults: UserDefaults = .standard) -> (devices: Int, date: Date?)? {
+        guard let data = defaults.data(forKey: lastScanKey),
+              let snap = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        let ts = snap["scannedAt"] as? TimeInterval ?? 0
+        let count = (snap["devices"] as? [[String: Any]])?.count ?? 0
+        return (count, ts > 0 ? Date(timeIntervalSince1970: ts) : nil)
+    }
 
     private func persist() {
         // Best-effort snapshot — minimal subset so re-opens have *something*
@@ -509,6 +562,8 @@ final class NetworkMapModel: ObservableObject {
     }
 
     func restoreLastScan() {
+        // Never mix the saved scan into one that's running.
+        guard !isScanning else { return }
         guard let data = UserDefaults.standard.data(forKey: Self.lastScanKey),
               let snap = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return }

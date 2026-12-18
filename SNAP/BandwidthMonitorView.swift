@@ -192,6 +192,51 @@ enum LatencyProbe {
     }
 }
 
+/// The Bandwidth Monitor's DNS reading: one lookup sent straight to the
+/// Mac's DNS server, timed. Going through macOS (getaddrinfo) mostly timed
+/// macOS's own saved answer, a few ms, not the network. Blocking; run off
+/// the main thread.
+enum DNSLatencyProbe {
+    static let name = "one.one.one.one"
+    static let timeout: TimeInterval = 3
+
+    enum Reading: Equatable {
+        case answered(ms: Double, server: String?)
+        /// No answer, or an error answer. Shown as "Failed", not as no data.
+        case failed(server: String?)
+    }
+
+    /// The first IPv4 DNS server, which is the one SNAP can send to directly.
+    static func server(from resolvers: [String]) -> String? {
+        resolvers.first { IPv4Address($0) != nil }
+    }
+
+    /// Asks `server` when there's one; with none (no IPv4 DNS server), falls
+    /// back to `system`, macOS's own lookup. Each returns ms, or nil for a failure.
+    static func measure(resolvers: [String], ask: (String) -> Double?,
+                        system: () -> Double?) -> Reading {
+        let server = server(from: resolvers)
+        let ms = server.map(ask) ?? system()
+        guard let ms else { return .failed(server: server) }
+        return .answered(ms: ms, server: server)
+    }
+
+    static func ask(_ server: String) -> Double? {
+        (try? DNSWire.query(server: server, name: name, type: .a, timeout: timeout))?.elapsedMs
+    }
+
+    static func systemLookup() -> Double? {
+        let t0 = Date()
+        var hints = addrinfo()
+        hints.ai_family = AF_INET
+        hints.ai_socktype = SOCK_STREAM
+        var res: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(name, "80", &hints, &res) == 0 else { return nil }
+        freeaddrinfo(res)
+        return Date().timeIntervalSince(t0) * 1000
+    }
+}
+
 // MARK: - Monitor
 
 final class BandwidthMonitor: ObservableObject {
@@ -203,8 +248,14 @@ final class BandwidthMonitor: ObservableObject {
     @Published var peakTx: Double = 0
     @Published var totalRx: Double = 0
     @Published var totalTx: Double = 0
-    @Published var selectedInterface = "en0"
+    @Published var selectedInterface = BandwidthMonitor.initialInterface(
+        defaultRoute: RouteInfo.defaultInterface(), available: BandwidthMonitor.availableInterfaces())
     @Published var isRunning = false
+
+    /// The interface picker is locked while the monitor runs, so Peak, Total
+    /// and the chart never mix two interfaces. Stop to choose another one.
+    var canChooseInterface: Bool { !isRunning }
+    static let interfaceLockedHelp = "Stop the monitor to choose another interface"
     // Latency & quality
     @Published var latencyMs: Double = 0
     @Published var jitterMs: Double = 0
@@ -219,6 +270,13 @@ final class BandwidthMonitor: ObservableObject {
     @Published var retransmitRate: Double = 0      // % of segments retransmitted
     @Published var tcpRetransmits: UInt32 = 0      // cumulative count this session
     @Published var dnsLatencyMs: Double = 0        // DNS resolution time
+    /// The last DNS lookup got no answer or an error answer.
+    @Published var dnsFailed = false
+    /// The DNS server timed, or nil when macOS's own lookup was used.
+    @Published var dnsServer: String?
+    /// Enough packets have been sent this session for the retransmit rate
+    /// to mean something (see `retransmitRate(retransmits:sent:)`).
+    @Published var retransmitMeasured = false
     @Published var ispName: String = "—"           // ISP / org name
     @Published var asnInfo: String = "—"           // ASN string
     @Published var externalIP: String = "—"
@@ -227,8 +285,7 @@ final class BandwidthMonitor: ObservableObject {
     private var latencyTimer: Timer?
     private var sessionTimer: Timer?
     private var ispTimer: Timer?
-    private var lastRx: UInt64 = 0
-    private var lastTx: UInt64 = 0
+    private var rates = InterfaceRateTracker()
     private var lastTime = Date()
     private var lastPingTimes: [Double] = []
     private var baseRetransmits: UInt32 = 0        // snapshot at session start
@@ -248,6 +305,8 @@ final class BandwidthMonitor: ObservableObject {
     /// Bumped by start() and stop() so a round from an earlier session
     /// doesn't land in this one.
     private var latencySession = 0
+    /// A DNS lookup is running, so a slow one doesn't overlap the next.
+    private var dnsRunning = false
 
     func start() {
         isRunning = true
@@ -255,16 +314,11 @@ final class BandwidthMonitor: ObservableObject {
         latencyRoundRunning = false
         latencyRounds = 0
         latencyTarget = LatencyTarget.all[0]
-        samples = []; latencyHistory = []; packetLossHistory = []
-        currentRx = 0; currentTx = 0
-        peakRx = 0; peakTx = 0
-        totalRx = 0; totalTx = 0
+        latencyHistory = []; packetLossHistory = []
         latencyMs = 0; jitterMs = 0; packetLoss = 0
-        retransmitRate = 0; tcpRetransmits = 0
-        dnsLatencyMs = 0
-        sessionSeconds = 0
-        (lastRx, lastTx) = getBytes()
-        lastTime = Date()
+        retransmitRate = 0; tcpRetransmits = 0; retransmitMeasured = false
+        dnsLatencyMs = 0; dnsFailed = false; dnsRunning = false
+        restartBandwidth()
         // Snapshot TCP stats at session start so retransmit rate is session-relative
         let (rt, sent) = Self.readTCPStats()
         baseRetransmits = rt; baseTCPSent = sent
@@ -292,12 +346,27 @@ final class BandwidthMonitor: ObservableObject {
         fetchISPInfo()
     }
 
+    /// Clears the download and upload readings and starts counting again
+    /// from the selected interface's current byte counters. Also restarts
+    /// the session clock, since Total is "this session".
+    private func restartBandwidth() {
+        samples = []
+        currentRx = 0; currentTx = 0
+        peakRx = 0; peakTx = 0
+        totalRx = 0; totalTx = 0
+        sessionSeconds = 0
+        rates.reset()
+        lastTime = Date()
+        _ = rates.rate(interface: selectedInterface, counters: getBytes(), at: lastTime)
+    }
+
     func stop() {
         timer?.invalidate(); latencyTimer?.invalidate()
         sessionTimer?.invalidate(); ispTimer?.invalidate()
         timer = nil; latencyTimer = nil; sessionTimer = nil; ispTimer = nil
         latencySession += 1
         latencyRoundRunning = false
+        dnsRunning = false
         isRunning = false
     }
 
@@ -305,21 +374,26 @@ final class BandwidthMonitor: ObservableObject {
 
     private func sampleBandwidth() {
         let now = Date()
-        let (rx, tx) = getBytes()
         let elapsed = now.timeIntervalSince(lastTime)
-        guard elapsed > 0 else { return }
-
-        let rxRate = rx >= lastRx ? Double(rx - lastRx) / elapsed : 0
-        let txRate = tx >= lastTx ? Double(tx - lastTx) / elapsed : 0
+        lastTime = now
+        let iface = selectedInterface
+        // nil: the interface changed or its counters reset. Skip the sample
+        // rather than record a zero or a huge rate.
+        guard elapsed > 0,
+              let r = rates.rate(interface: iface, counters: getBytes(), at: now)
+        else { return }
+        let rxRate = r.rx, txRate = r.tx
 
         DispatchQueue.main.async { [weak self] in
-            guard let s = self else { return }
+            // Measured after Stop, or on an interface that's no longer
+            // selected (the picker is locked while running): drop it
+            guard let s = self, s.isRunning, s.selectedInterface == iface else { return }
             s.currentRx = rxRate; s.currentTx = txRate
             s.peakRx = Swift.max(s.peakRx, rxRate)
             s.peakTx = Swift.max(s.peakTx, txRate)
             s.totalRx += rxRate * elapsed
             s.totalTx += txRate * elapsed
-            let sample = BandwidthSample(time: now, rxBps: rxRate, txBps: txRate, interface: s.selectedInterface)
+            let sample = BandwidthSample(time: now, rxBps: rxRate, txBps: txRate, interface: iface)
             if s.samples.count >= s.maxSamples { s.samples.removeFirst() }
             s.samples.append(sample)
             s.updateQuality()
@@ -327,7 +401,7 @@ final class BandwidthMonitor: ObservableObject {
             // the actual write off-thread; we just hand it the snapshot.
             BandwidthHistoryStore.shared.insert(HistorySample(
                 ts: now,
-                iface: s.selectedInterface,
+                iface: iface,
                 rxBps: rxRate,
                 txBps: txRate,
                 latencyMs:     s.latencyMs > 0     ? s.latencyMs     : nil,
@@ -338,7 +412,6 @@ final class BandwidthMonitor: ObservableObject {
                 quality:       s.qualityScore
             ))
         }
-        lastRx = rx; lastTx = tx; lastTime = now
     }
 
     // MARK: Latency + jitter + packet loss via TCP connect
@@ -386,6 +459,11 @@ final class BandwidthMonitor: ObservableObject {
                 if s.packetLossHistory.count > 60 { s.packetLossHistory.removeFirst() }
                 s.sampleTCPRetransmits()
                 s.updateQuality()
+                // Until enough packets are sent the retransmit rate isn't
+                // checked; leaving it out keeps its count where it was
+                s.evaluateAlerts(BandwidthMonitor.latencyRoundMetrics.filter {
+                    $0 != .retransmitRate || s.retransmitMeasured
+                })
             }
         }
     }
@@ -406,29 +484,48 @@ final class BandwidthMonitor: ObservableObject {
         let (rt, sent) = Self.readTCPStats()
         let sessionRt   = rt   >= baseRetransmits ? rt   - baseRetransmits : 0
         let sessionSent = sent >= baseTCPSent     ? sent - baseTCPSent     : 0
-        let rate = sessionSent > 0
-            ? Double(sessionRt) / Double(sessionSent) * 100.0 : 0.0
-        DispatchQueue.main.async { [weak self] in
-            self?.tcpRetransmits = sessionRt
-            self?.retransmitRate = Swift.min(rate, 100.0)
-        }
+        let rate = Self.retransmitRate(retransmits: sessionRt, sent: sessionSent)
+        // Set right away (this runs on the main thread) so the alert check
+        // that follows a latency round sees this round's rate
+        tcpRetransmits = sessionRt
+        retransmitMeasured = rate != nil
+        retransmitRate = rate ?? 0
     }
 
-    // MARK: DNS latency — time to resolve a known domain via system resolver
+    /// Below this many packets sent this session there's no rate: in the
+    /// first seconds one retransmit out of a few dozen packets read as
+    /// several percent and set off the 2% alert.
+    static let minimumSentForRetransmitRate: UInt32 = 1_000
+
+    /// Percent of sent packets that were retransmits, or nil when too few
+    /// have been sent to tell.
+    static func retransmitRate(retransmits: UInt32, sent: UInt32) -> Double? {
+        guard sent >= minimumSentForRetransmitRate else { return nil }
+        return Swift.min(Double(retransmits) / Double(sent) * 100.0, 100.0)
+    }
+
+    // MARK: DNS latency: time for the Mac's DNS server to answer
 
     private func measureDNS() {
+        // Main thread (the timer runs on the main run loop)
+        guard !dnsRunning else { return }
+        dnsRunning = true
+        let session = latencySession
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let t0 = Date()
-            // Use getaddrinfo — the system resolver, same path as all app DNS
-            var hints = addrinfo()
-            hints.ai_family = AF_INET
-            hints.ai_socktype = SOCK_STREAM
-            var res: UnsafeMutablePointer<addrinfo>?
-            let rc = getaddrinfo("one.one.one.one", "80", &hints, &res)
-            let elapsed = Date().timeIntervalSince(t0) * 1000
-            if rc == 0 { freeaddrinfo(res) }
+            let reading = DNSLatencyProbe.measure(resolvers: DNSInfo.systemResolvers(),
+                                                  ask: DNSLatencyProbe.ask,
+                                                  system: DNSLatencyProbe.systemLookup)
             DispatchQueue.main.async { [weak self] in
-                self?.dnsLatencyMs = rc == 0 ? elapsed : 0
+                guard let s = self, s.isRunning, s.latencySession == session else { return }
+                s.dnsRunning = false
+                switch reading {
+                case .answered(let ms, let server):
+                    s.dnsLatencyMs = ms; s.dnsFailed = false; s.dnsServer = server
+                    s.evaluateAlerts(BandwidthMonitor.dnsMetrics)
+                case .failed(let server):
+                    // Not checked against the DNS limit: there's no time to compare
+                    s.dnsLatencyMs = 0; s.dnsFailed = true; s.dnsServer = server
+                }
             }
         }
     }
@@ -491,37 +588,60 @@ final class BandwidthMonitor: ObservableObject {
                      : score >= 50 ? "Fair"
                      : score >= 25 ? "Poor"
                      : "Critical"
+    }
 
-        // Feed the alert manager with the freshest snapshot. The manager
-        // applies thresholds + consecutive-sample debouncing internally.
-        let snapshot: [AlertMetric: Double] = [
-            .latencyMs:      latencyMs,
-            .jitterMs:       jitterMs,
-            .packetLoss:     packetLoss,
-            .retransmitRate: retransmitRate,
-            .dnsLatencyMs:   dnsLatencyMs,
-        ]
+    // MARK: Alerts
+
+    /// Metrics that get a new reading after each latency round (every 3 s).
+    static let latencyRoundMetrics: [AlertMetric] = [.latencyMs, .jitterMs, .packetLoss, .retransmitRate]
+    /// Metrics that get a new reading after each DNS lookup (every 10 s).
+    static let dnsMetrics: [AlertMetric] = [.dnsLatencyMs]
+
+    /// Hands the alert manager only the metrics just measured, so each
+    /// reading counts once toward "N samples in a row". Checking every
+    /// metric on the 1 s bandwidth tick counted one latency reading 3 times.
+    private func evaluateAlerts(_ metrics: [AlertMetric]) {
+        let snapshot = Self.alertSnapshot(metrics, latencyMs: latencyMs, jitterMs: jitterMs,
+                                          packetLoss: packetLoss, retransmitRate: retransmitRate,
+                                          dnsLatencyMs: dnsLatencyMs)
         Task { @MainActor in AlertManager.shared.evaluate(snapshot) }
     }
 
-    // MARK: Interface bytes via getifaddrs
-
-    private func getBytes() -> (UInt64, UInt64) {
-        var ifaddr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifaddr) == 0 else { return (0, 0) }
-        defer { freeifaddrs(ifaddr) }
-        var ptr = ifaddr
-        while let ifa = ptr {
-            let name = String(cString: ifa.pointee.ifa_name)
-            if name == selectedInterface,
-               let sa = ifa.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_LINK),
-               let data = ifa.pointee.ifa_data {
-                let d = data.assumingMemoryBound(to: if_data.self).pointee
-                return (UInt64(d.ifi_ibytes), UInt64(d.ifi_obytes))
+    static func alertSnapshot(_ metrics: [AlertMetric], latencyMs: Double, jitterMs: Double,
+                              packetLoss: Double, retransmitRate: Double,
+                              dnsLatencyMs: Double) -> [AlertMetric: Double] {
+        var snapshot: [AlertMetric: Double] = [:]
+        for m in metrics {
+            switch m {
+            case .latencyMs:      snapshot[m] = latencyMs
+            case .jitterMs:       snapshot[m] = jitterMs
+            case .packetLoss:     snapshot[m] = packetLoss
+            case .retransmitRate: snapshot[m] = retransmitRate
+            case .dnsLatencyMs:   snapshot[m] = dnsLatencyMs
             }
-            ptr = ifa.pointee.ifa_next
         }
-        return (0, 0)
+        return snapshot
+    }
+
+    // MARK: Interface bytes (64-bit counters)
+
+    /// nil when the selected interface doesn't exist.
+    private func getBytes() -> (rx: UInt64, tx: UInt64)? {
+        InterfaceCounters.bytes(selectedInterface)
+    }
+
+    /// The interface the monitor starts on: the one carrying the default
+    /// route when the picker lists it, else en0, else the first listed.
+    static func initialInterface(defaultRoute: String?, available: [String]) -> String {
+        if let d = defaultRoute, available.contains(d) { return d }
+        if available.contains("en0") || available.isEmpty { return "en0" }
+        return available[0]
+    }
+
+    /// What the interface picker lists: `available`, plus the selected
+    /// interface when it has gone away, so the picker still shows it.
+    static func pickerInterfaces(available: [String], selected: String) -> [String] {
+        available.contains(selected) ? available : available + [selected]
     }
 
     static func availableInterfaces() -> [String] {
@@ -544,18 +664,56 @@ final class BandwidthMonitor: ObservableObject {
     }
 }
 
+// MARK: - Interface list
+
+/// Keeps the interface picker's list current. It was read once when the
+/// tab opened, so an adapter or VPN connected later didn't appear.
+final class InterfaceListWatcher: ObservableObject {
+    @Published private(set) var names: [String] = BandwidthMonitor.availableInterfaces()
+    private var pathMonitor: NWPathMonitor?
+
+    /// Re-reads the list now and whenever the network changes.
+    func start() {
+        reload()
+        guard pathMonitor == nil else { return }
+        let m = NWPathMonitor()
+        m.pathUpdateHandler = { [weak self] _ in
+            DispatchQueue.main.async { self?.reload() }
+        }
+        m.start(queue: .global(qos: .utility))
+        pathMonitor = m
+    }
+
+    func stop() {
+        pathMonitor?.cancel()
+        pathMonitor = nil
+    }
+
+    func reload() {
+        let now = BandwidthMonitor.availableInterfaces()
+        if now != names { names = now }
+    }
+
+    deinit { pathMonitor?.cancel() }
+}
+
 // MARK: - View
 
 struct BandwidthMonitorView: View {
     @StateObject private var monitor = BandwidthMonitor()
-    @State private var interfaces: [String] = BandwidthMonitor.availableInterfaces()
+    @StateObject private var interfaceList = InterfaceListWatcher()
 
     // v1.2.3: historical view from SQLite-backed BandwidthHistoryStore.
     @State private var range: HistoryRange = .live
     @State private var historySamples: [BandwidthSample] = []
     @State private var historyRowCount: Int = 0
     @State private var isLoadingHistory: Bool = false
+    /// Bumped by each history reload; only the latest one's result is shown.
+    @State private var historyRequest = 0
+    /// Why history isn't being saved, or nil when it is.
+    @State private var historyWriteProblem: String?
     @State private var confirmClearAll = false
+    @ObservedObject private var alerts = AlertManager.shared
 
     private let green  = NS.green
     private let blue   = NS.blue
@@ -572,15 +730,22 @@ struct BandwidthMonitorView: View {
         VStack(spacing: 0) {
             toolbar
             Divider()
-            AlertSettingsPanel()
+            alertsBar
             Divider()
             rangeBar
             Divider()
             content
         }
         .tabNavigationTitle(.bandwidth)
-        .onAppear { historyRowCount = BandwidthHistoryStore.shared.rowCount() }
-        .onDisappear { monitor.stop() }
+        .onAppear {
+            refreshRowCount()
+            interfaceList.start()
+            BandwidthHistoryStore.shared.currentWriteProblem { historyWriteProblem = $0 }
+        }
+        .onDisappear { monitor.stop(); interfaceList.stop() }
+        .onReceive(NotificationCenter.default.publisher(for: BandwidthHistoryStore.writeProblemChanged)) {
+            historyWriteProblem = $0.object as? String
+        }
         .onChange(of: range) { reloadHistory() }
         .onChange(of: monitor.selectedInterface) { if range != .live { reloadHistory() } }
         .confirmationDialog("Clear all bandwidth history?", isPresented: $confirmClearAll) {
@@ -661,9 +826,17 @@ struct BandwidthMonitorView: View {
 
             Spacer()
 
-            Text("\(historyRowCount) total samples in store")
-                .font(.system(size: 10, design: .monospaced))
-                .foregroundStyle(NS.text4)
+            if let problem = historyWriteProblem {
+                Label("History isn't being saved: \(problem).", systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 10))
+                    .foregroundStyle(NS.amber)
+                    .lineLimit(1)
+                    .help("SNAP couldn't save the latest bandwidth readings: \(problem). It keeps trying while the monitor runs.")
+            } else {
+                Text("\(historyRowCount) total samples in store")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(NS.text3)
+            }
 
             Menu {
                 Button("Refresh", action: reloadHistory)
@@ -681,7 +854,9 @@ struct BandwidthMonitorView: View {
     private func reloadHistory() {
         let iface = monitor.selectedInterface
         let r = range
-        guard r != .live else { historySamples = []; return }
+        historyRequest += 1
+        let request = historyRequest
+        guard r != .live else { historySamples = []; isLoadingHistory = false; return }
         isLoadingHistory = true
         Task.detached(priority: .utility) {
             let raw = BandwidthHistoryStore.shared.samples(iface: iface, range: r)
@@ -689,11 +864,18 @@ struct BandwidthMonitorView: View {
                 BandwidthSample(time: h.ts, rxBps: h.rxBps, txBps: h.txBps, interface: h.iface)
             }
             await MainActor.run {
+                // A slower, older reload (a 7 d query) must not replace a newer one
+                guard self.historyRequest == request else { return }
                 self.historySamples = mapped
-                self.historyRowCount = BandwidthHistoryStore.shared.rowCount()
                 self.isLoadingHistory = false
+                self.refreshRowCount()
             }
         }
+    }
+
+    /// The count is a full scan of the table, so it runs off the main thread.
+    private func refreshRowCount() {
+        BandwidthHistoryStore.shared.rowCount { historyRowCount = $0 }
     }
 
     // MARK: Toolbar
@@ -702,9 +884,13 @@ struct BandwidthMonitorView: View {
         HStack(spacing: 12) {
             Image(systemName: "chart.bar").foregroundStyle(.blue)
             Picker("Interface", selection: $monitor.selectedInterface) {
-                ForEach(interfaces, id: \.self) { i in Text(i).tag(i) }
+                ForEach(BandwidthMonitor.pickerInterfaces(available: interfaceList.names,
+                                                          selected: monitor.selectedInterface),
+                        id: \.self) { i in Text(i).tag(i) }
             }
             .fixedSize()
+            .disabled(!monitor.canChooseInterface)
+            .help(monitor.canChooseInterface ? "" : BandwidthMonitor.interfaceLockedHelp)
             if monitor.isRunning {
                 Text(sessionString).font(.caption.monospaced()).foregroundStyle(.secondary)
             }
@@ -714,11 +900,35 @@ struct BandwidthMonitorView: View {
                 Circle().fill(.green).frame(width: 8).opacity(0.8)
                 Text("Live").font(.caption).foregroundStyle(.green)
             } else {
-                Button("Start") { monitor.start() }.buttonStyle(.borderedProminent)
+                Button("Start") { interfaceList.reload(); monitor.start() }.buttonStyle(.borderedProminent)
             }
         }
         .padding(.horizontal, 16).padding(.vertical, 10)
         .background(NS.bg0)
+    }
+
+    // MARK: Alerts
+
+    /// Alert limits live in Settings > Alerts (they were a panel here before 1.6.0).
+    private var alertsBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "bell.fill").foregroundStyle(NS.amber)
+            Text("Alerts").font(.system(size: 12, weight: .semibold)).foregroundStyle(NS.text1)
+            Text(alertsSummary)
+                .font(.system(size: 11))
+                .foregroundStyle(NS.text3)
+            Spacer()
+            OpenSettingsButton(title: "Alert Settings…", pane: .alerts)
+                .controlSize(.small)
+        }
+        .padding(.horizontal, 16).padding(.vertical, 8)
+        .background(NS.bg1)
+    }
+
+    private var alertsSummary: String {
+        guard alerts.notificationsEnabled else { return "Off" }
+        let n = alerts.thresholds.filter(\.enabled).count
+        return "On, \(n) \(n == 1 ? "limit" : "limits")"
     }
 
     private var sessionString: String {
@@ -781,16 +991,20 @@ struct BandwidthMonitorView: View {
                          color: lossColor)
                 statDivider()
                 statCell("TCP RETX",
-                         monitor.retransmitRate > 0
+                         !monitor.retransmitMeasured && monitor.isRunning ? "Measuring…"
+                             : monitor.retransmitRate > 0
                              ? String(format: "%.1f%%", monitor.retransmitRate)
                              : "0%",
                          color: retxColor)
+                .help("Share of packets this Mac sent this session that had to be sent again. Shown once 1,000 packets have been sent.")
                 statDivider()
                 statCell("DNS LATENCY",
-                         monitor.dnsLatencyMs > 0
+                         monitor.dnsFailed ? "Failed"
+                             : monitor.dnsLatencyMs > 0
                              ? String(format: "%.0f ms", monitor.dnsLatencyMs)
                              : "—",
                          color: dnsColor)
+                .help(dnsHelp)
             }
             .padding(.vertical, 8)
 
@@ -899,20 +1113,21 @@ struct BandwidthMonitorView: View {
             case .chart:
                 Chart {
                     ForEach(Array(monitor.latencyHistory.enumerated()), id: \.offset) { i, v in
-                        let segColor: Color = v > 150 ? .red : v > 80 ? .yellow : .green
+                        let segColor = Self.latencyPointColor(v)
 
-                        // Area uses the segment colour subtly
                         AreaMark(x: .value("Sample", i), y: .value("ms", v))
-                            .foregroundStyle(segColor.opacity(0.1))
+                            .foregroundStyle(amber.opacity(0.1))
                             .interpolationMethod(.catmullRom)
 
-                        // Line coloured by this segment's threshold
-                        LineMark(x: .value("Sample", i), y: .value("ms", v),
-                                 series: .value("s", v > 150 ? "poor" : v > 80 ? "fair" : "good"))
-                            .foregroundStyle(segColor)
+                        // One line through every reading. Splitting it into
+                        // good/fair/poor series joined only same-colour
+                        // points, so lines jumped over the others.
+                        LineMark(x: .value("Sample", i), y: .value("ms", v))
+                            .foregroundStyle(amber)
                             .interpolationMethod(.catmullRom)
                             .lineStyle(StrokeStyle(lineWidth: 2))
 
+                        // Each reading's dot shows its good/fair/poor colour
                         PointMark(x: .value("Sample", i), y: .value("ms", v))
                             .foregroundStyle(segColor)
                             .symbolSize(20)
@@ -944,6 +1159,10 @@ struct BandwidthMonitorView: View {
                 .padding(.horizontal, 16).padding(.bottom, 12)
             }
         }
+    }
+
+    static func latencyPointColor(_ ms: Double) -> Color {
+        ms > 150 ? .red : ms > 80 ? .yellow : .green
     }
 
     private func measuringPlaceholder(_ text: String) -> some View {
@@ -1162,11 +1381,18 @@ struct BandwidthMonitorView: View {
         return green
     }
     private var retxColor: Color {
+        guard monitor.retransmitMeasured else { return .secondary }
         if monitor.retransmitRate > 10 { return .red }
         if monitor.retransmitRate > 2  { return .orange }
         return green
     }
+    private var dnsHelp: String {
+        let what = monitor.dnsServer.map { "your DNS server (\($0))" } ?? "macOS"
+        let fail = monitor.dnsFailed ? " The last lookup got no answer or an error." : ""
+        return "How long \(what) takes to look up \(DNSLatencyProbe.name), checked every 10 seconds.\(fail)"
+    }
     private var dnsColor: Color {
+        if monitor.dnsFailed { return .red }
         guard monitor.dnsLatencyMs > 0 else { return .secondary }
         if monitor.dnsLatencyMs > 200 { return .red }
         if monitor.dnsLatencyMs > 80  { return .orange }

@@ -243,7 +243,10 @@ enum SSDPCollector {
         return results
     }
 
-    private static func parseResponse(_ text: String) -> IdentitySignal {
+    /// The USN header isn't read: after "::" it holds the search target
+    /// ("upnp:rootdevice" or a URN like
+    /// "urn:schemas-upnp-org:device:InternetGatewayDevice:1"), not a model.
+    static func parseResponse(_ text: String) -> IdentitySignal {
         var server: String?
         var location: String?
         var model: String?
@@ -255,13 +258,6 @@ enum SSDPCollector {
                 location = String(line.dropFirst("location:".count)).trimmingCharacters(in: .whitespaces)
             } else if lower.hasPrefix("x-model-name:") {
                 model = String(line.dropFirst("x-model-name:".count)).trimmingCharacters(in: .whitespaces)
-            } else if lower.hasPrefix("usn:") {
-                // USN often contains friendly model id between "::" and end
-                let usn = String(line.dropFirst("usn:".count))
-                if let r = usn.range(of: "::") {
-                    let tail = String(usn[r.upperBound...]).trimmingCharacters(in: .whitespaces)
-                    if !tail.isEmpty && model == nil { model = tail }
-                }
             }
         }
         return .ssdp(server: server, model: model, location: location)
@@ -613,8 +609,15 @@ final class MDNSCollector: NSObject, NetServiceBrowserDelegate, NetServiceDelega
     }
 
     private func finish() {
-        for b in browsers { b.stop() }
-        for s in resolving { s.stop() }
+        // The delegate properties don't retain this collector, so clear them
+        // and stop monitoring: a TXT update after the collector is freed
+        // must not reach it.
+        for b in browsers { b.delegate = nil; b.stop() }
+        for s in resolving {
+            s.delegate = nil
+            s.stopMonitoring()
+            s.stop()
+        }
         browsers = []
         resolving = []
         if let cont = continuation {
@@ -651,7 +654,8 @@ final class MDNSCollector: NSObject, NetServiceBrowserDelegate, NetServiceDelega
 
         let txtData = service.txtRecordData() ?? Data()
         let txt = NetService.dictionary(fromTXTRecord: txtData)
-        let (model, friendly) = parseTXT(serviceType: service.type, txt: txt)
+        let (model, friendly) = Self.parseTXT(serviceType: service.type, txt: txt,
+                                              serviceName: service.name)
         let signal = IdentitySignal.mDNS(service: stripTrailingDot(service.type),
                                          model: model,
                                          friendly: friendly,
@@ -681,27 +685,65 @@ final class MDNSCollector: NSObject, NetServiceBrowserDelegate, NetServiceDelega
         }
     }
 
-    private func parseTXT(serviceType: String,
-                          txt: [String: Data]) -> (model: String?, friendly: String?) {
+    /// Model and friendly name for one resolved service. The friendly name
+    /// is the service's own name ("Living Room") unless a TXT key really
+    /// holds a name. Several TXT keys aren't names: AirPlay "deviceid" is
+    /// the MAC, RAOP "cn" the codec list, HomeKit "ci" a category number,
+    /// companion-link "rpHN" a rotating ID, Printer "note" the location.
+    static func parseTXT(serviceType: String,
+                         txt: [String: Data],
+                         serviceName: String) -> (model: String?, friendly: String?) {
         func str(_ key: String) -> String? {
             guard let d = txt[key], let s = String(data: d, encoding: .utf8) else { return nil }
-            return s.isEmpty ? nil : s
+            let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            return t.isEmpty ? nil : t
         }
+        let own = friendlyServiceName(serviceName)
         switch serviceType {
-        case "_googlecast._tcp.":   return (model: str("md"), friendly: str("fn"))
-        case "_airplay._tcp.":      return (model: str("model"), friendly: str("deviceid"))
-        case "_raop._tcp.":         return (model: str("am"), friendly: str("cn"))
-        case "_hap._tcp.":          return (model: str("md"), friendly: str("ci"))
+        case "_googlecast._tcp.":   return (model: str("md"), friendly: str("fn") ?? own)
+        case "_airplay._tcp.":      return (model: str("model"), friendly: own)
+        case "_raop._tcp.":         return (model: str("am"), friendly: own)
+        case "_hap._tcp.":          return (model: str("md"), friendly: own)
         case "_companion-link._tcp.":
-            return (model: str("rpMd") ?? str("rpHN") ?? str("rpMRtID"), friendly: str("rpHN"))
-        case "_sonos._tcp.":        return (model: str("mdl"), friendly: str("rincon"))
+            return (model: str("rpMd"), friendly: own)
+        case "_sonos._tcp.":        return (model: str("mdl"), friendly: own)
         case "_ipp._tcp.", "_ipps._tcp.":
-            return (model: str("ty") ?? str("usb_MDL"), friendly: str("note"))
+            return (model: str("ty") ?? str("usb_MDL"), friendly: own)
         case "_workstation._tcp.": return (model: nil, friendly: nil)
         default:
             return (model: str("md") ?? str("model") ?? str("ty"),
-                    friendly: str("fn") ?? str("nm") ?? str("name"))
+                    friendly: str("fn") ?? str("nm") ?? str("name") ?? own)
         }
+    }
+
+    /// The readable part of a Bonjour service name. RAOP names are
+    /// "<MAC>@<name>", so only the part after "@" is kept. A name that is
+    /// only a MAC address, a number, or a long hex ID isn't a name.
+    static func friendlyServiceName(_ raw: String) -> String? {
+        var name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let at = name.firstIndex(of: "@") {
+            name = String(name[name.index(after: at)...]).trimmingCharacters(in: .whitespaces)
+        }
+        guard !name.isEmpty, !looksLikeID(name) else { return nil }
+        return name
+    }
+
+    /// A MAC address, a plain number, or a run of 12 or more hex digits,
+    /// alone or after a one-word prefix ("Sonos-<hex>", "RINCON_<hex>").
+    static func looksLikeID(_ s: String) -> Bool {
+        func isHexID(_ t: String) -> Bool {
+            let hexOnly = t.filter { $0 != ":" && $0 != "-" && $0 != "_" && $0 != " " }
+            if hexOnly.isEmpty { return true }
+            if hexOnly.allSatisfy(\.isNumber) { return true }
+            return hexOnly.count >= 12 && hexOnly.allSatisfy(\.isHexDigit)
+        }
+        if isHexID(s) { return true }
+        if let sep = s.firstIndex(where: { $0 == "-" || $0 == "_" }),
+           s[..<sep].allSatisfy(\.isLetter) {
+            let tail = String(s[s.index(after: sep)...])
+            return tail.count >= 12 && isHexID(tail)
+        }
+        return false
     }
 
     private func stripTrailingDot(_ s: String) -> String {

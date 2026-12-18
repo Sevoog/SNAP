@@ -35,6 +35,10 @@ final class VisualTraceViewModel: ObservableObject {
     /// Hops the location service didn't answer for (not private addresses,
     /// which have no location by design).
     @Published var geoFailures = 0
+    /// A bad host caught before the run, or traceroute's own error
+    @Published var errorMessage: String?
+    /// The host this run traced, for Copy/Export (the field may change later)
+    @Published private(set) var target = ""
 
     // Identifies the current run. Without it a previous run's onFinish could
     // end a new run, and its late lookups appended old hops to the new list.
@@ -42,6 +46,8 @@ final class VisualTraceViewModel: ObservableObject {
     // Set by Stop, so the stopped traceroute's last lines start no lookups
     private var stopped = false
     private var lookups: [Task<Void, Never>] = []
+    // Hop lines read in this run, so a run that found none can say so
+    private var hopLines = 0
 
     var currentRegion: MKCoordinateRegion {
         MKCoordinateRegion(
@@ -54,6 +60,15 @@ final class VisualTraceViewModel: ObservableObject {
         stop()
         hops = []
         geoFailures = 0
+        errorMessage = nil
+        hopLines = 0
+        let host = SystemToolInput.cleanHost(host)
+        guard !host.isEmpty else { return }
+        if let problem = SystemToolInput.hostProblem(host, tool: "traceroute") {
+            errorMessage = problem
+            return
+        }
+        target = host
         isRunning = true
         stopped = false
         let id = UUID()
@@ -64,16 +79,31 @@ final class VisualTraceViewModel: ObservableObject {
         process = Shell.stream("/usr/sbin/traceroute", args: ["-m", "20", "-q", "1", "-w", "3", host],
             onLine: { [weak self] line in
                 guard let self, self.runID == id, !self.stopped else { return }
+                // traceroute's own errors ("unknown host") go to the banner
+                if let err = SystemToolInput.tracerouteError(line) {
+                    if self.errorMessage == nil || self.errorMessage == Self.noHopsMessage { self.errorMessage = err }
+                    return
+                }
                 if let hop = parseTracerouteLine(line) {
+                    hopLines += 1
                     lookups.append(Task { await self.geolocate(hop: hop, runID: id) })
                 }
             },
             onFinish: { [weak self] in
                 guard let self, self.runID == id else { return }
                 self.isRunning = false
+                // The last lines can land just after the finish, so look a
+                // moment later before saying nothing came back
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                    guard let self, self.runID == id, !self.stopped else { return }
+                    if self.hopLines == 0 && self.errorMessage == nil { self.errorMessage = Self.noHopsMessage }
+                }
             }
         )
     }
+
+    /// Shown when traceroute ended without printing a hop or an error.
+    static let noHopsMessage = "Traceroute ended without finding any hops. Check the host name and your connection."
 
     /// The note under the toolbar when some hops couldn't be placed.
     static func failureMessage(_ count: Int) -> String? {
@@ -285,11 +315,11 @@ struct VisualTraceRouteView: View {
                 TextField("Hostname or IP", text: $host)
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 280)
-                    .onSubmit { if !host.isEmpty && !model.isRunning { model.start(host: host) } }
+                    .onSubmit { if !SystemToolInput.cleanHost(host).isEmpty && !model.isRunning { model.start(host: host) } }
                 Spacer()
                 if !model.hops.isEmpty {
                     ToolActionBar("Visual-Trace",
-                                  text: { "Visual trace to \(host)\n\nhop\tip\thostname\trtt\tcity\tcountry\torg\n" + model.hops.map { "\($0.hop)\t\($0.ip)\t\($0.hostname)\t\($0.rtt)\t\($0.city)\t\($0.country)\t\($0.org)" }.joined(separator: "\n") },
+                                  text: { "Visual trace to \(model.target)\n\nhop\tip\thostname\trtt\tcity\tcountry\torg\n" + model.hops.map { "\($0.hop)\t\($0.ip)\t\($0.hostname)\t\($0.rtt)\t\($0.city)\t\($0.country)\t\($0.org)" }.joined(separator: "\n") },
                                   csv: { "hop,ip,hostname,rtt,city,country,org\n" + model.hops.map { "\($0.hop),\($0.ip),\(csvEscape($0.hostname)),\($0.rtt),\(csvEscape($0.city)),\(csvEscape($0.country)),\(csvEscape($0.org))" }.joined(separator: "\n") })
                 }
                 if model.isRunning {
@@ -301,13 +331,15 @@ struct VisualTraceRouteView: View {
                 } else {
                     Button("Trace Route") { model.start(host: host) }
                         .buttonStyle(.borderedProminent)
-                        .disabled(host.isEmpty)
+                        .disabled(SystemToolInput.cleanHost(host).isEmpty)
                 }
             }
             .padding(.horizontal, 16).padding(.vertical, 10)
             .background(NS.bg0)
 
             Divider()
+
+            if let errorMessage = model.errorMessage { ToolErrorBanner(message: errorMessage) }
 
             if let note = VisualTraceViewModel.failureMessage(model.geoFailures) {
                 HStack(spacing: 8) {

@@ -8,6 +8,7 @@
 import SwiftUI
 import AppKit
 import CoreLocation
+import UserNotifications
 
 // Single source of truth for the version shown anywhere in the UI —
 // reads MARKETING_VERSION via Info.plist, so a bump in the project
@@ -26,7 +27,9 @@ enum AppInfo {
 struct SNAPApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @ObservedObject private var updates = UpdateChecker.shared
-    @ObservedObject private var loginItem = LoginItem.shared
+
+    /// The main window's scene, so Settings can open it again for the Quick Tour.
+    static let mainWindowID = "main"
 
     init() {
         // Before anything reads a preference. The test host leaves the real
@@ -35,7 +38,7 @@ struct SNAPApp: App {
     }
 
     var body: some Scene {
-        WindowGroup {
+        WindowGroup(id: Self.mainWindowID) {
             ContentView()
                 .frame(minWidth: 900, idealWidth: 1100, minHeight: 620, idealHeight: 720)
         }
@@ -46,19 +49,29 @@ struct SNAPApp: App {
                 Button("About SNAP") {
                     appDelegate.showAbout()
                 }
-                Button("Check for Updates…") {
+                // The "update available" sheet shows in the main window.
+                MainWindowCommand("Check for Updates…") { _ in
                     updates.checkNow()
                 }
                 .disabled(updates.isChecking)
-                Divider()
-                Toggle("Open at Login", isOn: Binding(get: { loginItem.isEnabled },
-                                                      set: { loginItem.set($0) }))
+                // Settings… (⌘,) comes from the Settings scene below. Open at
+                // Login and automatic update checks are in its General pane.
             }
-            CommandGroup(after: .newItem) {
-                Button("Save Session Report…") {
-                    NotificationCenter.default.post(name: .exportSessionReport, object: nil)
+            // SNAP has one main window. File > New Window (⌘N) is replaced,
+            // because a second window ran a second copy of the Dashboard's
+            // polling and showed every dialog twice.
+            CommandGroup(replacing: .newItem) {
+                MainWindowCommand("Save Session Report…",
+                                  shortcut: KeyboardShortcut("r", modifiers: [.command, .shift])) { wasOpen in
+                    // An open window handles the request. A window opened
+                    // just now isn't listening yet, and the save panel
+                    // doesn't need it.
+                    if wasOpen {
+                        NotificationCenter.default.post(name: .exportSessionReport, object: nil)
+                    } else {
+                        SessionReporter.writeReport()
+                    }
                 }
-                .keyboardShortcut("r", modifiers: [.command, .shift])
             }
             CommandGroup(before: .windowList) {
                 Button("Network Change Log") {
@@ -75,7 +88,7 @@ struct SNAPApp: App {
                 .keyboardShortcut("?", modifiers: .command)
             }
             CommandGroup(after: .help) {
-                Button("Quick Tour…") {
+                MainWindowCommand("Quick Tour…") { _ in
                     OnboardingManager.shared.show()
                 }
                 Divider()
@@ -102,6 +115,10 @@ struct SNAPApp: App {
             }
         }
 
+        Settings {
+            SettingsView()
+        }
+
         MenuBarExtra {
             MenuBarView()
         } label: {
@@ -116,13 +133,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, CLLocationManagerDelegate {
     // Strong reference required — CLLocationManager deallocates if stored as local var
     private var locationManager: CLLocationManager?
 
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // No window tabs: "Show Tab Bar" and the tab bar's + button would
+        // open a second main window.
+        NSWindow.allowsAutomaticWindowTabbing = false
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        // Show alert banners even while SNAP is the frontmost app
+        UNUserNotificationCenter.current().delegate = AlertNotificationPresenter.shared
         ThemeManager.shared.applyAppearance()  // light/dark AppKit chrome to match the theme
         requestLocationPermission()
         _ = MenuBarMonitor.shared  // start background bandwidth sampling immediately
         OUIDatabase.preload()      // warm the 39k-entry IEEE registry off-thread
         if !AppInfo.isRunningTests { NetworkChangeLog.shared.start() }
+        WidgetFeed.shared.start()  // desktop widgets; a no-op in tests and builds with no team
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -199,9 +225,37 @@ class AppDelegate: NSObject, NSApplicationDelegate, CLLocationManagerDelegate {
     }
 }
 
+/// A menu command whose result shows in the main window. With that window
+/// closed (SNAP running in the menu bar), it opens the window first instead
+/// of doing nothing. `action` gets whether the window was already open.
+private struct MainWindowCommand: View {
+    let title: String
+    let shortcut: KeyboardShortcut?
+    let action: (_ wasOpen: Bool) -> Void
+    @Environment(\.openWindow) private var openWindow
+
+    init(_ title: String, shortcut: KeyboardShortcut? = nil,
+         action: @escaping (_ wasOpen: Bool) -> Void) {
+        self.title = title
+        self.shortcut = shortcut
+        self.action = action
+    }
+
+    var body: some View {
+        Button(title) {
+            let wasOpen = MainWindowTracker.bringToFront()
+            if !wasOpen {
+                NSApp.activate(ignoringOtherApps: true)
+                openWindow(id: SNAPApp.mainWindowID)
+            }
+            action(wasOpen)
+        }
+        .keyboardShortcut(shortcut)
+    }
+}
+
 // MARK: - Notification Names
 extension Notification.Name {
-    static let refreshData               = Notification.Name("refreshData")
     static let locationPermissionChanged = Notification.Name("locationPermissionChanged")
 }
 

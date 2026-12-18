@@ -389,31 +389,41 @@ final class ThemeManager {
 
 // MARK: - Picker UI (used in the Dashboard toolbar)
 
-struct ThemePicker: View {
+/// The themes, grouped, with a checkmark on the current one. The picker's
+/// menu, and the Theme submenu in the Status Board's More menu.
+struct ThemeMenuItems: View {
     private var mgr = ThemeManager.shared
 
     var body: some View {
-        Menu {
-            let grouped = Dictionary(grouping: Theme.all, by: \.group)
-            ForEach(["Built-in", "Developer", "Themed", "E-ink"], id: \.self) { group in
-                if let themes = grouped[group] {
-                    Section(group) {
-                        ForEach(themes) { theme in
-                            Button {
-                                mgr.select(theme)
-                            } label: {
-                                HStack {
-                                    Text(theme.name)
-                                    if theme.id == mgr.current.id {
-                                        Spacer()
-                                        Image(systemName: "checkmark")
-                                    }
+        let grouped = Dictionary(grouping: Theme.all, by: \.group)
+        ForEach(["Built-in", "Developer", "Themed", "E-ink"], id: \.self) { group in
+            if let themes = grouped[group] {
+                Section(group) {
+                    ForEach(themes) { theme in
+                        Button {
+                            mgr.select(theme)
+                        } label: {
+                            HStack {
+                                Text(theme.name)
+                                if theme.id == mgr.current.id {
+                                    Spacer()
+                                    Image(systemName: "checkmark")
                                 }
                             }
                         }
                     }
                 }
             }
+        }
+    }
+}
+
+struct ThemePicker: View {
+    private var mgr = ThemeManager.shared
+
+    var body: some View {
+        Menu {
+            ThemeMenuItems()
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: "paintbrush.fill")

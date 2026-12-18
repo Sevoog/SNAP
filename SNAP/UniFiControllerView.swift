@@ -32,6 +32,7 @@
 // macOS Keychain.
 
 import SwiftUI
+import Combine
 import Security
 import CryptoKit
 
@@ -65,11 +66,11 @@ struct UniFiDevice: Identifiable, Hashable {
 
 // MARK: - Keychain helpers
 
-private enum UniFiKeychain {
-    private static let service = "com.sevagbardakjian.snap.unifi"
+enum UniFiKeychain {
+    static let service = "com.sevagbardakjian.snap.unifi"
     /// Where builds before 1.5.7 kept the password. It's moved to `service`
     /// the first time it's read.
-    private static let legacyService = "com.bardaklabs.snap.unifi"
+    static let legacyService = "com.bardaklabs.snap.unifi"
 
     /// False when the Keychain refused the write.
     @discardableResult
@@ -91,23 +92,48 @@ private enum UniFiKeychain {
         // Drop the old copy only once the new one exists.
         guard SecItemAdd(attrs as CFDictionary, nil) == errSecSuccess else { return false }
         delete(service: legacyService, key: key)
+        refusals.clear(key)
         return true
     }
 
     static func load(host: String, username: String) -> String? {
-        let key = "\(host)|\(username)"
-        if let password = read(service: service, key: key) { return password }
-        guard let password = read(service: legacyService, key: key) else { return nil }
-        save(host: host, username: username, password: password)
-        return password
+        load(key: "\(host)|\(username)", refusals: refusals, read: read(service:key:),
+             migrate: { save(host: host, username: username, password: $0) })
     }
 
-    static func delete(key: String) {
+    /// Reads the current item, then the pre-1.5.7 one (moved over by
+    /// `migrate`). A read the Keychain refused (access denied, locked) isn't
+    /// tried again this run until the password is saved or deleted, so
+    /// opening the UniFi tool again doesn't bring the prompt back each time.
+    static func load(key: String, refusals: UniFiRefusedReads,
+                     read: (_ service: String, _ key: String) -> SNMPSecretLookup,
+                     migrate: (String) -> Void) -> String? {
+        guard !refusals.contains(key) else { return nil }
+        for svc in [service, legacyService] {
+            switch read(svc, key) {
+            case .found(let password):
+                if svc == legacyService { migrate(password) }
+                return password
+            case .failed:
+                refusals.insert(key)
+                return nil
+            case .missing:
+                continue
+            }
+        }
+        return nil
+    }
+
+    static func delete(host: String, username: String) {
+        let key = "\(host)|\(username)"
         delete(service: service, key: key)
         delete(service: legacyService, key: key)
+        refusals.clear(key)
     }
 
-    private static func read(service: String, key: String) -> String? {
+    static let refusals = UniFiRefusedReads()
+
+    private static func read(service: String, key: String) -> SNMPSecretLookup {
         let query: [String: Any] = [
             kSecClass as String:       kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -116,12 +142,14 @@ private enum UniFiKeychain {
             kSecMatchLimit as String:  kSecMatchLimitOne,
         ]
         var result: AnyObject?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return .missing }
+        guard status == errSecSuccess,
               let data = result as? Data,
               let s = String(data: data, encoding: .utf8) else {
-            return nil
+            return .failed
         }
-        return s
+        return .found(s)
     }
 
     private static func delete(service: String, key: String) {
@@ -131,6 +159,37 @@ private enum UniFiKeychain {
             kSecAttrAccount as String: key,
         ]
         SecItemDelete(q as CFDictionary)
+    }
+}
+
+/// Keychain items whose read was refused during this run of SNAP.
+final class UniFiRefusedReads: @unchecked Sendable {
+    private let lock = NSLock()
+    private var keys: Set<String> = []
+
+    func contains(_ key: String) -> Bool { lock.lock(); defer { lock.unlock() }; return keys.contains(key) }
+    func insert(_ key: String) { lock.lock(); keys.insert(key); lock.unlock() }
+    func clear(_ key: String) { lock.lock(); keys.remove(key); lock.unlock() }
+}
+
+/// Where the controller password is kept. The app uses the Keychain; tests
+/// use an in-memory store.
+protocol UniFiPasswordStore {
+    /// False when the store refused the write.
+    func save(host: String, username: String, password: String) -> Bool
+    func load(host: String, username: String) -> String?
+    func delete(host: String, username: String)
+}
+
+struct UniFiKeychainStore: UniFiPasswordStore {
+    func save(host: String, username: String, password: String) -> Bool {
+        UniFiKeychain.save(host: host, username: username, password: password)
+    }
+    func load(host: String, username: String) -> String? {
+        UniFiKeychain.load(host: host, username: username)
+    }
+    func delete(host: String, username: String) {
+        UniFiKeychain.delete(host: host, username: username)
     }
 }
 
@@ -155,17 +214,40 @@ struct UniFiCertificate: Equatable, Sendable {
     }
 }
 
+/// The UniFi tool's saved controller settings. Before 1.6.0 these were
+/// "unifi.host", "unifi.user" and "unifi.remember"; PreferenceMigration moves them.
+enum UniFiSettings {
+    static let hostKey = "com.sevagbardakjian.snap.unifi.host"
+    static let userKey = "com.sevagbardakjian.snap.unifi.user"
+    static let rememberKey = "com.sevagbardakjian.snap.unifi.remember"
+
+    /// Posted when Settings > Saved Passwords forgets the saved login, so an
+    /// open UniFi tab drops the password it filled in and unticks Remember.
+    static let loginForgotten = Notification.Name("com.sevagbardakjian.snap.unifi.loginForgotten")
+}
+
 /// Approved fingerprints, keyed by "host:port". Fingerprints aren't secret,
 /// so UserDefaults (not the Keychain) is the right home.
 enum UniFiCertPins {
-    private static let key = "unifi.certPins"
+    /// Before 1.6.0 this was "unifi.certPins"; PreferenceMigration moves it.
+    static let key = "com.sevagbardakjian.snap.unifi.certPins"
 
     private static func hostKey(_ url: URL) -> String {
         "\(url.host?.lowercased() ?? ""):\(url.port ?? 443)"
     }
 
-    private static var all: [String: String] {
-        UserDefaults.standard.dictionary(forKey: key) as? [String: String] ?? [:]
+    private static var all: [String: String] { pinnedHosts() }
+
+    /// The "host:port" of every pinned controller, for Settings > Saved
+    /// Passwords. Fingerprints aren't secret, but only the hosts are shown.
+    static func pinnedHosts(_ defaults: UserDefaults = .standard) -> [String: String] {
+        defaults.dictionary(forKey: key) as? [String: String] ?? [:]
+    }
+
+    /// Forgets every pinned certificate. The next connection to each
+    /// controller asks again.
+    static func forgetAll(_ defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: key)
     }
 
     static func fingerprint(for url: URL) -> String? {
@@ -559,6 +641,27 @@ actor UniFiClient {
         throw ClientError.http(http.statusCode, detail)
     }
 
+    /// Ends the session on the controller, so its token stops working, and
+    /// closes this client's connections. Best effort: a controller that
+    /// can't be reached or refuses just lets the session expire on its own.
+    func logout() async {
+        if !sessionCookies.isEmpty || csrfToken != nil,
+           let url = URL(string: Self.logoutPath(shape), relativeTo: host) {
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            stamp(&req, includeAuth: true)
+            req.httpBody = Data("{}".utf8)
+            _ = try? await send(req)
+        }
+        sessionCookies = [:]
+        csrfToken = nil
+        session.finishTasksAndInvalidate()
+    }
+
+    static func logoutPath(_ shape: APIShape) -> String {
+        shape == .modern ? "/api/auth/logout" : "/api/logout"
+    }
+
     // MARK: Devices
 
     func devices() async throws -> [UniFiDevice] {
@@ -670,11 +773,15 @@ func roleForUniFiType(_ type: String, model: String) -> DeviceRole {
 @MainActor
 final class UniFiControllerModel: ObservableObject {
 
-    @Published var host: String = UserDefaults.standard.string(forKey: "unifi.host") ?? "https://192.168.1.1"
-    @Published var username: String = UserDefaults.standard.string(forKey: "unifi.user") ?? ""
+    @Published var host: String
+    @Published var username: String
     @Published var password: String = ""
     @Published var twoFactorCode: String = ""
-    @Published var rememberCredentials: Bool = UserDefaults.standard.bool(forKey: "unifi.remember")
+    @Published var rememberCredentials: Bool
+
+    /// The Keychain in the app; tests pass their own.
+    private let passwords: UniFiPasswordStore
+    private let defaults: UserDefaults
 
     @Published var connectionStatus = "Not connected"
     @Published var isConnecting = false
@@ -706,10 +813,48 @@ final class UniFiControllerModel: ObservableObject {
 
     var isConnected: Bool { client != nil }
 
-    init() {
+    /// The controller address the devices came from, as it was at Connect.
+    /// Exports use it, so editing the Host field afterwards doesn't relabel
+    /// the list.
+    @Published private(set) var connectedController: String?
+
+    private var forgetSubscription: AnyCancellable?
+
+    init(passwords: UniFiPasswordStore = UniFiKeychainStore(), defaults: UserDefaults = .standard) {
+        self.passwords = passwords
+        self.defaults = defaults
+        host = defaults.string(forKey: UniFiSettings.hostKey) ?? "https://192.168.1.1"
+        username = defaults.string(forKey: UniFiSettings.userKey) ?? ""
+        rememberCredentials = defaults.bool(forKey: UniFiSettings.rememberKey)
         if rememberCredentials, !username.isEmpty,
-           let stored = UniFiKeychain.load(host: host, username: username) {
+           let stored = passwords.load(host: host, username: username) {
             self.password = stored
+        }
+        forgetSubscription = NotificationCenter.default.publisher(for: UniFiSettings.loginForgotten)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.password = ""
+                self?.rememberCredentials = false
+            }
+    }
+
+    /// The Remember checkbox. Ticking it saves the password after the next
+    /// successful connect. Unticking it deletes the saved password now.
+    func userSetRemember(_ on: Bool) {
+        rememberCredentials = on
+        guard !on else { return }
+        defaults.set(false, forKey: UniFiSettings.rememberKey)
+        forgetSavedPassword()
+    }
+
+    /// Deletes the password saved for the host and user in the fields, and
+    /// for the ones last saved, in case the fields were edited since.
+    private func forgetSavedPassword() {
+        passwords.delete(host: host, username: username)
+        let savedHost = defaults.string(forKey: UniFiSettings.hostKey) ?? host
+        let savedUser = defaults.string(forKey: UniFiSettings.userKey) ?? username
+        if savedHost != host || savedUser != username {
+            passwords.delete(host: savedHost, username: savedUser)
         }
     }
 
@@ -745,6 +890,7 @@ final class UniFiControllerModel: ObservableObject {
                 let devs = try await c.devices()
                 await MainActor.run {
                     self.client = c
+                    self.connectedController = url.absoluteString
                     self.devices = UniFiDevice.sortedForDisplay(devs)
                     self.connectionStatus = "Connected · \(devs.count) device\(devs.count == 1 ? "" : "s")"
                     self.isConnecting = false
@@ -837,6 +983,9 @@ final class UniFiControllerModel: ObservableObject {
             do {
                 let devs = try await c.devices()
                 await MainActor.run {
+                    // Disconnected (or reconnected) while this was in flight:
+                    // the answer belongs to a session that's gone
+                    guard self.client === c else { return }
                     self.devices = UniFiDevice.sortedForDisplay(devs)
                     self.lastRefresh = Date()
                     self.connectionStatus = "Connected · \(devs.count) device\(devs.count == 1 ? "" : "s")"
@@ -844,47 +993,67 @@ final class UniFiControllerModel: ObservableObject {
                 }
             } catch UniFiClient.ClientError.unauthenticated,
                     UniFiClient.ClientError.http(401, _) {
-                // Session expired or rejected — re-authenticate.
-                await MainActor.run { self.client = nil }
-                self.connect()
+                // Session expired or rejected: sign in again, but only if this
+                // is still the current session. After Disconnect (which logs
+                // out, so a late request can come back 401) it isn't.
+                let current = await MainActor.run { () -> Bool in
+                    guard self.client === c else { return false }
+                    self.client = nil
+                    return true
+                }
+                if current { self.connect() }
             } catch UniFiClient.ClientError.untrustedCertificate(let cert, let previous) {
-                // Certificate changed mid-session — drop the session and ask.
+                // Certificate changed mid-session: drop the session and ask.
                 await MainActor.run {
+                    guard self.client === c else { return }
                     self.client = nil
                     if let url = URL(string: self.host) {
                         self.askToTrust(cert, previous: previous, url: url)
                     }
                 }
             } catch {
-                await MainActor.run { self.errorMessage = Self.errorText(error, controller: self.host) }
+                await MainActor.run {
+                    guard self.client === c else { return }
+                    self.errorMessage = Self.errorText(error, controller: self.host)
+                }
             }
         }
     }
 
     func disconnect() {
+        // Log out on the controller too, so the session token stops working
+        // there. It runs on its own; the window doesn't wait for it.
+        if let c = client { Task { await c.logout() } }
         client = nil
+        connectedController = nil
         devices.removeAll()
         connectionStatus = "Not connected"
         lastRefresh = nil
         needsTwoFactor = false
         twoFactorCode = ""
+        // Remember on keeps the password for next time. With it off,
+        // nothing should stay saved.
+        if !rememberCredentials { forgetSavedPassword() }
     }
 
     private func saveSettings() {
-        UserDefaults.standard.set(host, forKey: "unifi.host")
-        UserDefaults.standard.set(username, forKey: "unifi.user")
+        defaults.set(host, forKey: UniFiSettings.hostKey)
+        defaults.set(username, forKey: UniFiSettings.userKey)
         if rememberCredentials, !password.isEmpty,
-           !UniFiKeychain.save(host: host, username: username, password: password) {
+           !passwords.save(host: host, username: username, password: password) {
             rememberCredentials = false
             errorMessage = "Connected, but SNAP couldn't save the password in your Keychain, so you'll need to enter it next time."
         }
-        UserDefaults.standard.set(rememberCredentials, forKey: "unifi.remember")
+        defaults.set(rememberCredentials, forKey: UniFiSettings.rememberKey)
     }
 
     // MARK: Export
 
+    /// What the exports name as the controller: the one connected to.
+    private var exportController: String { connectedController ?? host }
+
     func exportText() -> String {
-        var s = "UniFi Controller — \(host)\n"
+        var s = "UniFi Controller: \(exportController)\n"
         s += "site: default · \(devices.count) device\(devices.count == 1 ? "" : "s")\n\n"
         s += "name\tmac\tmodel\ttype\trole\tip\tstate\tfirmware\tuptime\n"
         for d in devices {
@@ -913,7 +1082,7 @@ final class UniFiControllerModel: ObservableObject {
             ]
         }
         let payload: [String: Any] = [
-            "controller": host,
+            "controller": exportController,
             "site": "default",
             "captured_at": ISO8601DateFormatter().string(from: Date()),
             "devices": items,
@@ -1109,9 +1278,11 @@ struct UniFiControllerView: View {
             .textContentType(.oneTimeCode)
             .disabled(model.isConnected || model.isConnecting)
             .help("6-digit TOTP / SMS code. Leave blank if 2FA isn't enabled. Single-use — never stored.")
-        Toggle("Remember", isOn: $model.rememberCredentials)
+        Toggle("Remember", isOn: Binding(get: { model.rememberCredentials },
+                                         set: { model.userSetRemember($0) }))
             .toggleStyle(.checkbox).font(.system(size: 11))
             .fixedSize()
+            .help("Save the password in your Keychain when you connect, and fill it in next time. Untick to delete it.")
     }
 
     @ViewBuilder

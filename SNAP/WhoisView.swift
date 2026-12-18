@@ -7,11 +7,29 @@
 
 import SwiftUI
 
+/// One Summary row. Fields like Name Server and Domain Status repeat, so a
+/// row is identified by its position in the output, not by its field name.
+struct WhoisSummaryRow: Identifiable, Equatable {
+    let id: Int
+    let key: String
+    let value: String
+}
+
 struct WhoisView: View {
     @State private var query = ""
     @State private var result = ""
     @State private var isRunning = false
-    @State private var parsed: [(String, String)] = []
+    @State private var parsed: [WhoisSummaryRow] = []
+    /// The query the shown results came from (the field may have been
+    /// edited since), for the Copy and Export header
+    @State private var lookedUp = ""
+    /// Why the query can't be looked up, shown under the controls
+    @State private var inputError: String?
+    /// The running lookup, so Stop can end it
+    @State private var whoisTask: Task<Void, Never>?
+    /// Identifies the current run; Stop and a new lookup change it, so an
+    /// older run's output is dropped
+    @State private var runID = UUID()
 
     /// The query without surrounding spaces or line breaks (a pasted
     /// "example.com " used to reach whois with the space).
@@ -28,10 +46,11 @@ struct WhoisView: View {
                 HistoryMenuButton(key: .whois) { query = $0 }
                 Spacer()
                 if !result.isEmpty {
-                    ToolActionBar("Whois", text: { "Whois \(trimmedQuery)\n\n" + result })
+                    ToolActionBar("Whois", text: { "Whois \(lookedUp)\n\n" + result })
                 }
                 if isRunning {
                     ProgressView().controlSize(.small)
+                    Button("Stop") { stopWhois() }
                 } else {
                     Button("Lookup") { startWhois() }
                         .buttonStyle(.borderedProminent)
@@ -41,6 +60,10 @@ struct WhoisView: View {
             }
             .padding(.horizontal, 16).padding(.vertical, 10)
             .background(NS.bg0)
+
+            if let inputError {
+                ToolErrorBanner(message: inputError)
+            }
 
             Divider()
 
@@ -53,13 +76,13 @@ struct WhoisView: View {
                         Text("No data").foregroundStyle(.secondary).frame(maxWidth: .infinity)
                         Spacer()
                     } else {
-                        List(parsed, id: \.0) { (key, val) in
+                        List(parsed) { row in
                             HStack(alignment: .top) {
-                                Text(key)
+                                Text(row.key)
                                     .font(.caption.bold())
                                     .frame(width: 140, alignment: .trailing)
                                     .foregroundStyle(.secondary)
-                                Text(val)
+                                Text(row.value)
                                     .font(.caption)
                                     .textSelection(.enabled)
                                 Spacer()
@@ -90,22 +113,52 @@ struct WhoisView: View {
     private func startWhois() {
         let v = trimmedQuery
         guard !v.isEmpty else { return }
+        if let problem = Self.queryProblem(v) {
+            inputError = problem
+            return
+        }
+        inputError = nil
         ToolHistory.shared.add(.whois, v)
         result = ""
         parsed = []
+        lookedUp = v
         isRunning = true
+        let run = UUID()
+        runID = run
 
-        Task {
-            let output = await Shell.run("/usr/bin/whois", args: [v])
+        whoisTask = Task {
+            let output = await Shell.run("/usr/bin/whois", args: [v], stopsOnCancel: true)
+            let stopped = Task.isCancelled
             await MainActor.run {
-                result = output
-                parsed = parseWhois(output)
+                guard runID == run else { return }
+                result = stopped ? Self.stoppedText(output) : output
+                parsed = Self.parseWhois(output)
                 isRunning = false
+                whoisTask = nil
             }
         }
     }
 
-    private func parseWhois(_ raw: String) -> [(String, String)] {
+    /// Ends the running lookup. What whois printed so far is kept.
+    private func stopWhois() {
+        whoisTask?.cancel()
+        isRunning = false
+    }
+
+    /// A problem with a (trimmed) query, or nil when it can go to whois.
+    /// A leading dash would be read by whois as one of its own options.
+    static func queryProblem(_ query: String) -> String? {
+        if query.hasPrefix("-") { return "A domain, IP address or AS number can't start with a dash." }
+        return nil
+    }
+
+    /// The output of a lookup that was stopped before it finished.
+    static func stoppedText(_ output: String) -> String {
+        let kept = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        return kept.isEmpty ? "Stopped." : kept + "\n\nStopped before the lookup finished."
+    }
+
+    static func parseWhois(_ raw: String) -> [WhoisSummaryRow] {
         let interestingKeys = [
             "Domain Name", "Registrar", "Registrant Name", "Registrant Organization",
             "Registrant Email", "Creation Date", "Updated Date", "Expiry Date",
@@ -114,7 +167,7 @@ struct WhoisView: View {
             "OrgName", "Address", "City", "StateProv", "PostalCode",
             "abuse-mailbox", "descr", "origin", "route", "aut-num"
         ]
-        var results: [(String, String)] = []
+        var results: [WhoisSummaryRow] = []
         var seen = Set<String>()
 
         for line in raw.components(separatedBy: "\n") {
@@ -128,7 +181,7 @@ struct WhoisView: View {
                 let dedupKey = key + value
                 if !seen.contains(dedupKey) {
                     seen.insert(dedupKey)
-                    results.append((key, value))
+                    results.append(WhoisSummaryRow(id: results.count, key: key, value: value))
                 }
             }
         }

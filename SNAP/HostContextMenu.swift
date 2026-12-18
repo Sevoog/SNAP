@@ -77,6 +77,13 @@ struct HostContextMenu: ViewModifier {
                         favs.remove(id)
                     }
                 } label: { Label("Remove from Favorites", systemImage: "star.slash") }
+            } else if favs.isFull {
+                // A menu can't explain a refusal, so say it in the item.
+                Button {} label: {
+                    Label("Favorites Full (\(FavoritesManager.maxFavorites) of \(FavoritesManager.maxFavorites))",
+                          systemImage: "star")
+                }
+                .disabled(true)
             } else {
                 Button {
                     favs.add(host: host)

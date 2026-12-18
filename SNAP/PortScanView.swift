@@ -34,6 +34,8 @@ struct PortScanView: View {
     // land in the next one's table
     @State private var runID = UUID()
     @State private var errorMessage: String?
+    // The host this scan ran against, for Copy/Export (the field may change later)
+    @State private var scannedHost = ""
 
     private var displayResults: [PortResult] {
         onlyOpen ? results.filter { $0.status == .open } : results
@@ -218,7 +220,7 @@ struct PortScanView: View {
     private var scanActions: some View {
         if !results.isEmpty {
             ToolActionBar("Port-Scan",
-                          text: { "Port scan \(host)\n\nport\tservice\tstatus\n" + results.sorted { $0.port < $1.port }.map { "\($0.port)\t\($0.service)\t\($0.status.rawValue)" }.joined(separator: "\n") },
+                          text: { "Port scan \(scannedHost)\n\nport\tservice\tstatus\n" + results.sorted { $0.port < $1.port }.map { "\($0.port)\t\($0.service)\t\($0.status.rawValue)" }.joined(separator: "\n") },
                           csv: { "port,service,status\n" + results.sorted { $0.port < $1.port }.map { "\($0.port),\(csvEscape($0.service)),\($0.status.rawValue)" }.joined(separator: "\n") })
                 .fixedSize()
         }
@@ -283,6 +285,7 @@ struct PortScanView: View {
             return
         }
         totalCount = ports.count
+        scannedHost = v
         isRunning = true
         let services = commonServices
         let id = UUID()
@@ -395,11 +398,21 @@ enum PortScan {
         await Task.detached { TCPPing.resolve(host, port: 80)?.display }.value
     }
 
+    /// Plain TCP that skips any proxy set in System Settings. Network.framework
+    /// otherwise sends the connect through a SOCKS proxy, and the proxy's
+    /// answer would make every port read "Open". (A direct attempt that fails
+    /// may still fall back to the proxy, but only well after a probe's timeout.)
+    static func parameters() -> NWParameters {
+        let params = NWParameters.tcp
+        params.preferNoProxies = true
+        return params
+    }
+
     /// One TCP connect to `host` (an address from `resolve`). Cancelling the
     /// task cancels the connection, so Stop ends in-flight probes at once.
     static func probe(host: String, port: Int, timeout: Double) async -> PortResult.PortStatus {
         guard let nwPort = NWEndpoint.Port(rawValue: UInt16(clamping: port)) else { return .filtered }
-        let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .tcp)
+        let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: parameters())
         // Shared by the state handler, the timeout and cancellation, so the
         // continuation resumes exactly once
         final class Once: @unchecked Sendable {
@@ -437,20 +450,3 @@ enum PortScan {
     }
 }
 
-// Simple async semaphore
-actor AsyncSemaphore {
-    private var count: Int
-    private var waiters: [CheckedContinuation<Void, Never>] = []
-
-    init(limit: Int) { self.count = limit }
-
-    func wait() async {
-        if count > 0 { count -= 1; return }
-        await withCheckedContinuation { waiters.append($0) }
-    }
-
-    func signal() {
-        if waiters.isEmpty { count += 1 }
-        else { waiters.removeFirst().resume() }
-    }
-}

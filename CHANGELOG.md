@@ -3,6 +3,126 @@ All notable changes to SNAP (Sev's Network Analysis Platform)
 
 ---
 
+## [1.6.0] - 2026-12-18
+
+### Added: Status Board 2.0
+
+The Status Board (⌘⇧B) is rebuilt for a spare monitor or a wall screen.
+
+- **Several boards:** make as many named boards as you like, from the Home, Homelab, or Gaming template or empty. Boards… in the More (…) menu renames, reorders, and deletes them. Switch with the page dots next to the board's name, the Left and Right arrow keys, or 1 to 9. The board you had before 1.6 becomes "Home", and the detached window remembers its own board.
+- **Rotation:** turn it on in the More menu to show the next board every 10 s, 30 s, 1 min, or 5 min, with a thin progress line under the header. Space pauses it, and it waits while you edit the layout, enlarge a tile, or an alert banner shows.
+- **Tile sizes:** each tile can be Small (1×1), Wide (2×1), or Large (2×2) on a 4-column grid, or 2 columns when the board is under 1,280 points wide. Edit Layout adds a size button to each tile, and you can drag tiles to reorder them. Tiles always stay inside their own space on the grid.
+- **Two new tiles:** Big Number shows one reading (download, upload, gateway latency, health score, or Wi-Fi signal) large enough to read across a room. Incidents lists recent alerts, network changes, and speed tests, and scrolls slowly when they don't all fit.
+- **Enlarge a tile:** click it to fill the board; Esc puts it back.
+- **Alerts on the board:** when your Mac goes offline, the router stops answering, or a gateway ping takes 250 ms or more, a large banner says so (for example "Internet down · 0:42") and goes away on its own when things recover. The board takes a faint amber tint while the connection is degraded and a faint red one while it's down.
+- **Motion:** boards slide when they change, and numbers roll to their new value. With Reduce Motion on, boards fade instead, numbers change without rolling, and Incidents doesn't scroll.
+
+### Added: desktop widgets
+
+Five widgets for the desktop and Notification Center. Right-click the desktop, choose Edit Widgets…, and search for SNAP.
+
+- **Connection** (small): online or offline, internet latency, and the Wi-Fi network and band.
+- **Speed Test** (small): your last result and a Run test button. The test runs in the background with no window; if SNAP isn't running, it starts in the menu bar. The widget shows each step as it runs and then the result, which is saved to Speed Test history like any other test. If the test can't finish, the widget says why and offers Try again. While a widget test runs, the Speed Test pane's Start Test button waits for it.
+- **Bandwidth** (medium): download and upload right now on the active interface, with a sparkline.
+- **Favorites** (medium): up to four favorites, each up or down, with its latency or how long it's been down.
+- **Network Overview** (large): the health score, router and internet latency, Wi-Fi signal, the last speed test, a router latency sparkline, and a Refresh button.
+
+The widgets show what SNAP already measures and say how long ago it updated; they never contact the network themselves. While at least one SNAP widget is in use, SNAP pings `1.1.1.1` once a minute for the internet latency (skipped when the Dashboard measured it in the last minute). Reset SNAP also deletes the widgets' saved data. Widgets need a build signed with a Developer ID or Apple Development certificate; a build from source with no team shows "Open SNAP to start".
+
+### Added: a Settings window
+
+SNAP > Settings… (⌘,) gathers SNAP's settings in one place. It has six panes:
+
+- **General:** Open at Login, *Check for updates automatically* with a Check Now button, and Show Quick Tour.
+- **Appearance:** the 12 themes as a grid of previews. The Appearance menu stays as it is.
+- **Alerts:** alerts on or off, and the latency, packet loss, jitter, TCP retransmit, and DNS limits, moved here from the panel in Bandwidth Monitor. Bandwidth Monitor keeps an *Alert Settings…* button that opens this pane. If macOS is blocking SNAP's notifications, the pane says so and has a button to System Settings.
+- **History & Data:** one row for each kind of saved history (bandwidth history, Speed Test history, iPerf3 history, the network change log, alert events, recent inputs in every tool, and the last Network Map scan), with its count or size and a *Clear…* button that asks first. A new choice keeps bandwidth history for 7, 30, or 90 days (30 is the default and the old fixed value); a shorter choice deletes older history right away.
+  - **Clear History…** deletes all history and logs, and keeps settings, layouts, favorites, saved servers, Wake-on-LAN devices, and saved passwords.
+  - **Reset SNAP…** deletes everything: SNAP's preferences, its Application Support folder, and its UniFi and SNMP Keychain items. Then it quits and opens SNAP again with the Quick Tour, like a new install.
+  - Both confirmations list exactly what will be deleted.
+- **Saved Passwords:** the saved UniFi login (controller and username, never the password) with Forget, trusted UniFi certificates with Forget, and SNMP community strings saved for each host, including the Status Board's copy, with Forget for each and Forget All. SNAP never shows a password or community string.
+- **Layout:** Reset Dashboard and Reset Status Board, each asking first.
+
+### Changed: notarized by Apple
+
+SNAP is now notarized as well as signed with a Developer ID: Apple's service checked the app, and its approval is attached to it. Opening it the first time shows only macOS's usual "downloaded from the internet" question, with no trip to Privacy & Security. `scripts/release.sh` sends each release to Apple, attaches the approval, checks that macOS sees the app as notarized, and stops if any step fails.
+
+### Changed: the SNAP menu
+
+The SNAP menu now has About SNAP, Check for Updates…, and Settings…. Open at Login moved to Settings > General. The *Check for updates automatically* checkbox shown with each update check's result (added in 1.5.10) is gone; the setting is in Settings > General, and the one-time question about it now points there.
+
+### Changed: preference names
+
+The last preference keys without SNAP's prefix now use `com.sevagbardakjian.snap.*` names, like the rest since 1.5.9. SNAP renames them the first time 1.6.0 opens and keeps their values: alert thresholds and whether alerts are on, the last Network Map scan, Speed Test and iPerf3 history, and the UniFi controller URL, username, Remember setting, and trusted certificates. Going back to an earlier version afterward starts those settings fresh.
+
+
+### Changed: quieter in the background, and more private reports
+
+- **Paused while the window isn't visible:** the sidebar's online check and the Dashboard's pings to your router and 1.1.1.1 stop while the main window is closed, minimized, hidden, or fully covered, and refresh as soon as you can see it again.
+- **Idle in the menu bar:** SNAP still pings your router every 10 seconds for the menu bar status dot, but favorites are checked only while the main window or a Status Board shows them.
+- **Session Report:** this Mac's name and your public IP address are left out unless you tick *Include this Mac's name and public IP address* when saving. The box starts unticked every time, and with it unticked saving a report contacts nothing on the network.
+
+### Changed: clearer results
+
+- **Network Health:** outbound port 25 (email) is blocked on purpose by nearly every home internet provider, so it now shows as "Blocked (normal for home connections)" and no longer turns the verdict to "Restricted".
+- **SSL/TLS Checker:** the grade now also counts the TLS version (1.0 or 1.1), weak or old ciphers (NULL, export, RC4, 3DES, CBC, no forward secrecy), weak signatures (MD5, SHA-1), and RSA keys under 2048 bits. Each reason for a lower grade is listed next to it.
+- **MTR:** choose *Trace with: UDP* (the default) or *ICMP* to find the route. ICMP reaches hosts that ignore UDP traceroute probes.
+- **Bandwidth Monitor:** the interface picker is locked while the monitor runs; stop it to choose another interface.
+
+### Fixed: problems found in a full review of the app
+
+A review of every source file after 1.5.10 found these. Each is fixed and covered by tests.
+
+- **Network Info and DHCP Leases:** lease, renewal, and rebind times were misread (macOS prints them in hex), so a 24-hour lease showed as "4h 13m" and renewal as "0s". Router and DNS values kept curly braces, and Expires never appeared. DHCP Leases listed every interface as having a lease, even without one, and now lists only real leases, starting with your main connection. Network Info's Refresh now updates its detail cards.
+- **Vendor names:** about a third of devices showed no vendor or the wrong one, because `arp` prints MAC addresses without leading zeros. Fixed in ARP Table, Network Map, Bulk Discovery, Connections, and the Dashboard.
+- **Network Map:** a new scan kept the previous scan's devices, so offline devices stayed "Online" and old names stuck to reused addresses. Each scan now starts fresh, and devices outside the scanned range, broadcast, and multicast entries are left out.
+- **UniFi:** unticking Remember, or disconnecting with it off, never deleted the saved password from the Keychain. Now it does.
+- **Network Health:** the STUN check tried TCP, which Google's STUN server doesn't answer, so it failed on every network and the verdict read "Restricted". It now sends a real STUN request over UDP.
+- **DNS Propagation, DNS Benchmark, BGP/ASN, Fingerprint:** large answers came back cut off and showed as "no records" (google.com's TXT records, for example). Queries now ask for larger answers and retry over TCP when one is still cut off.
+- **Ping and Traceroute:** errors such as an unknown host, a bad count, or an IPv6 address were never shown, so you saw "No data yet". They now appear in plain words, and pasted spaces are trimmed.
+- **Fingerprint:** its name lookups no longer freeze the window.
+- **WiFi Analyzer:** every access point and band broadcasting your network's name was marked Connected, so the banner could show the wrong channel and signal. It now uses the access point you're actually joined to.
+- **Routing Hello:** HSRPv2 priority and virtual IP, and GLBP state and priority, were read from the wrong bytes.
+- **Status Board:** once opened, its DNS, Top Talkers, System, and public IP monitors kept running until SNAP quit, even in the menu bar. They now run only while the board shows them. Top Talkers never worked (`nettop` rejected SNAP's options) and now shows the busiest apps.
+- **Live bandwidth:** the menu bar, Dashboard card, and Status Board watched a fixed adapter, so a Mac on Ethernet or a dock read 0. They now follow the connection your Mac is using, and Bandwidth Monitor starts on it.
+- **Traffic counters:** totals wrapped every 4 GB and showed impossible speeds. SNAP now reads 64-bit counters everywhere, and a counter reset no longer shows as a huge spike.
+- **Wi-Fi names under the hardened runtime:** the app now carries the Location entitlement macOS expects, and `scripts/release.sh` signs with the project's entitlements (1.5.10 shipped without any) and refuses to ship without it.
+- **Smaller fixes:** Copy and Export in Active Connections mark shortened IPv6 addresses with "…" like the table does, and Subnet Calculator shows host counts with thousands separators and its map label in readable text.
+
+### Fixed: more from the review
+
+- **Ping:** the last lost packet is now counted, so loss no longer reads low. **Traceroute** no longer pairs one router's name with another router's address. **Visual Trace** trims pasted spaces and shows why a trace failed instead of quietly resetting. **MTU Discovery** tries each size up to three times, so one lost ping doesn't read as "too big". **MTR** now also pings the target when it ignored the trace.
+- **DNS Lookup:** a name with no record of the type you asked for now says so, instead of showing the zone's SOA record as the answer. **DNS Benchmark** has a Stop button, and a misspelled domain no longer counts as a failure for every resolver.
+- **Fingerprint:** names are looked up through your Mac's own DNS (not 1.1.1.1), an IP address gets a reverse lookup instead of being looked up as a name, the OS guess works for every TTL, and a run where nothing answers says so.
+- **Network Info:** switching interfaces quickly can no longer show one interface's lease under another.
+- **HTTP Probe** always asks the server: no cached answers and no stored cookies. **Whois** shows repeated fields such as Name Server correctly. **Bonjour** pauses while its tab isn't showing. **Multi-Host Compare** could crash, or change the wrong row, when a host was deleted while you were typing in it.
+- **Bandwidth Monitor:** changing the interface while it ran mixed two interfaces' readings (it's now locked while running, see above). **Speed Test**'s live line no longer spikes, the screen updates about 10 times a second instead of on every packet, and download reuses one connection.
+- **Alerts:** one bad reading can no longer fire an alert set for several readings in a row, and alert banners now show while SNAP is in front.
+- **Syslog:** auto-scroll keeps following after 5,000 messages, and connections from senders that went quiet are closed. **Packet Capture** updates the table in batches instead of redrawing up to 100,000 rows for every packet. **Routing Hello** says when one of its listeners fails while the others keep listening. The tools that read a command's output line by line (Ping, Traceroute, MTR, Visual Trace, Packet Capture) no longer risk mixing up lines between threads.
+- **Network Map device names and types:** the SSDP model no longer reads "upnp:rootdevice", Windows PCs aren't labelled NAS, a web page title no longer beats the device's real name, UniFi switches are switches, Bonjour IDs and MAC addresses no longer show as names, and hostname rules match whole words (a name containing "switch" is no longer a game console). HP ProCurve and Aruba switches are no longer labelled printers. Map and Bulk Discovery limit how many devices they probe at once, so they no longer run out of connections on big networks, and the Map stops its Bonjour monitoring when a scan ends.
+- **SNMP Neighbors:** hopping to a neighbor keeps the community string that worked.
+- **Menu bar:** Quick Ping shows the real packet loss, Quick DNS uses your Mac's own DNS (it used to send names to Cloudflare) and lists only addresses, and its details refresh each time it opens. The Status Board shows the right Wi-Fi channel width.
+- **Readability:** 28 faint labels (search fields, empty-list messages, hints) were below 4.5:1 contrast in every theme and now meet it, as do Daylight's amber links and some red error notes.
+- **SNAP is one window:** File > New Window is gone, since each extra window repeated all of SNAP's background checks. A tool behind the ⌘K palette or the Status Board can no longer be started by pressing Return.
+- **First launch** no longer shows "Thanks for updating" right after the Quick Tour. The **⌘K palette** scrolls to the selected command with the arrow keys. The **Session Report** waits up to 5 seconds for your public IP, and says so if the file can't be saved. Reading this Mac's name no longer blocks the window.
+
+### Fixed: smaller problems from the review
+
+- **DNS tools:** IPv6 answers are written short (2001:db8::1), names with non-English letters (bücher.de) work, an ANY query and an IPv6 DNS server address each get a plain message, and DNS Propagation, Benchmark, and BGP now show records the way DNS Lookup does (SOA, SRV, CAA, quoted TXT). DNS Propagation's CSV quotes its fields, and its results keep the name and type that were checked.
+- **Copy and Export everywhere:** headers name what was actually run, not what's in the fields now, a failed save says so, and CSV fields are quoted (ARP Table, DNS Propagation). Stopped hosts in Multi-Host exports say "Stopped".
+- **Stop buttons:** HTTP Probe, Whois, Fingerprint, and ARP Table's Sweep /24 now have Stop.
+- **HTTP Probe:** a hidden POST body is no longer sent with GET, HEAD, or DELETE, large responses are capped, and a whole request is limited to 60 seconds. **Whois** refuses input starting with "-". **BGP/ASN** can't run two lookups at once and explains private or unannounced addresses.
+- **Network Health** no longer leaks network sessions, its port check is safe at high socket numbers, and its localhost check says it tests this Mac's settings. **MTU Discovery** explains a bad size range. **Network Info**'s Refresh reloads the Wi-Fi and DHCP cards too. **Port Scan** connects directly instead of through a SOCKS proxy set in System Settings. **Ping** keeps the newest 1,000 rows on long runs while its totals count every probe.
+- **ARP Table** says when hostnames are looked up for only the first 64 hosts, and a withheld table gets a calm explanation. **Sweep /24** sweeps your main connection. **DNS Benchmark** ranks by speed and loss together, so one lost query no longer sinks a fast resolver, and its progress moves with each query. **Wake-on-LAN** rejects 0.0.0.0. **SSL/TLS Checker** shows IP addresses in certificates, and a connection that drops during the trust check no longer reads as untrusted. **Bonjour**: one failing service type no longer hides the list, and SNAP now declares every Bonjour type it looks for.
+- **Bandwidth Monitor:** history is pruned while it runs and the space is given back, a failed save is shown, the latency line is one line, and the interface list updates when your network changes. DNS latency now asks your DNS server directly instead of the Mac's cache, and a failed lookup shows "Failed". **Alerts:** limits save as you type and must be above 0, notification permission is asked only when alerts are turned on or about to be shown, and the retransmit rate waits for enough packets. **Interface Stats** no longer blocks the window when it refreshes.
+- **Speed Test:** after an iPerf3 run the Cloudflare pane no longer shows a stale result, Copy and Export cover the same test (the history has its own Export), a blank iPerf3 port uses 5201, and Stop holds. **WiFi Analyzer** recognizes WEP, WPA Enterprise, and Enhanced Open, keeps hidden networks' channel and band, plots signal history by time, forgets access points not seen for a while, and can't start a scan while one is running. **Network Change Log** records a VPN's new address as a change.
+- **Syslog:** Export has only the messages on screen, Pause holds messages instead of dropping them, the filter lists every facility, RFC 5424 messages read correctly, and a listener waiting for the network says so. **Active Connections** no longer re-reads every app's connections every few seconds, and its State filter keeps your choice.
+- **SNMP** decodes rare device IDs starting with 2 correctly, and community string fields are masked in SNMP, Bulk Discovery, and Fingerprint. **Bulk Discovery** results stream in as hosts finish, and devices without a name no longer show "(noSuchObject)". **Network Map** no longer follows a device's redirect to an outside website, and "This Mac" is your main connection. Two Juniper router models are labelled correctly. **Where Is It?** no longer runs the launchd fallback for an address that just isn't in the table.
+- **UniFi:** Disconnect logs out on the controller, and a Keychain read you refused isn't asked again until the password changes.
+- **Dashboard:** the Traceroute card keeps its last hops, the Port Scan card can't count a port twice, Ping and Traceroute cards don't mix runs, Whois has a timeout, the HTTP card shows redirects, and scrolling a card out of view no longer stops it. A public IP is shown only when ipify returns a real address. **Favorites** says why it refused a duplicate or an 11th favorite.
+- **Status Board:** ⌘K no longer opens hidden underneath it, the board can't show twice, the Bandwidth tile's "Uptime" reads "Session time", and the health timeline shows real alerts instead of placeholder bars. **Menu commands** open the main window first when SNAP is only in the menu bar. The **menu bar** reads DNS servers the same way as the rest of SNAP.
+---
+
 ## [1.5.10] - 2026-11-25
 
 A bug-fix release. A review of every tool turned up features that failed silently, reported wrong results, or couldn't be stopped. This release fixes them.

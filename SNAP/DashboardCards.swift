@@ -509,6 +509,9 @@ private struct PingDashCard: View {
     @State private var summary = "—"
     @State private var running = false
     @State private var process: Process?
+    /// Bumped by each start. Output from an older run is dropped, so a quick
+    /// Stop and Ping never mixes the old run's replies into the new one.
+    @State private var runID = 0
     private var themeMgr = ThemeManager.shared
 
     var body: some View {
@@ -553,7 +556,7 @@ private struct PingDashCard: View {
                 if lines.isEmpty {
                     Text("No samples yet.")
                         .font(.system(size: 10))
-                        .foregroundStyle(NS.text4)
+                        .foregroundStyle(NS.text3)
                         .padding(.top, 2)
                 }
             }
@@ -564,6 +567,8 @@ private struct PingDashCard: View {
         let target = host.trimmingCharacters(in: .whitespaces)
         guard !target.isEmpty else { return }
         ToolHistory.shared.add(.ping, target)
+        runID += 1
+        let run = runID
         lines.removeAll()
         summary = "running…"
         running = true
@@ -594,12 +599,14 @@ private struct PingDashCard: View {
                     seq += 1
                     let n = seq
                     DispatchQueue.main.async {
+                        guard runID == run else { return }
                         lines.append((seq: n, ms: rtt))
                     }
                 } else if line.contains("Request timeout") {
                     seq += 1
                     let n = seq
                     DispatchQueue.main.async {
+                        guard runID == run else { return }
                         lines.append((seq: n, ms: nil))
                     }
                 }
@@ -627,7 +634,7 @@ private struct PingDashCard: View {
             }
             DispatchQueue.main.async {
                 // A run started after this one was stopped owns the card now
-                if let current = process, current !== proc { return }
+                guard runID == run else { return }
                 lines = final.enumerated().map { (seq: $0.offset + 1, ms: $0.element) }
                 summary = text
                 running = false
@@ -757,7 +764,7 @@ private struct LookupDashCard: View {
                 if rows.isEmpty && note.isEmpty {
                     Text("No results yet.")
                         .font(.system(size: 10))
-                        .foregroundStyle(NS.text4)
+                        .foregroundStyle(NS.text3)
                 }
             }
         }
@@ -834,17 +841,17 @@ private struct PortScanDashCard: View {
                             .frame(width: 6, height: 6)
                         Text(verbatim: "\(port)")
                             .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(open ? NS.text1 : NS.text4)
+                            .foregroundStyle(open ? NS.text1 : NS.text3)
                             .frame(width: 36, alignment: .leading)
                         Text(open ? "open" : "closed/filtered")
                             .font(.system(size: 9))
-                            .foregroundStyle(open ? NS.green : NS.text4)
+                            .foregroundStyle(open ? NS.green : NS.text3)
                     }
                 }
                 if !note.isEmpty {
-                    Text(note).font(.system(size: 10)).foregroundStyle(NS.red)
+                    Text(note).font(.system(size: 10)).foregroundStyle(NS.readable(NS.red, on: NS.bg2))
                 } else if results.isEmpty {
-                    Text("Idle.").font(.system(size: 10)).foregroundStyle(NS.text4)
+                    Text("Idle.").font(.system(size: 10)).foregroundStyle(NS.text3)
                 }
             }
         }
@@ -878,14 +885,13 @@ private struct PortScanDashCard: View {
         var done = 0
         for (port, h) in endpoints {
             let conn = NWConnection(host: h, port: NWEndpoint.Port(integerLiteral: UInt16(port)), using: .tcp)
-            var resolved = false
-            let lock = NSLock()
+            // The timer and the connection race to answer for this port;
+            // only the first one counts.
+            let answer = DashOnce()
             let timer = DispatchSource.makeTimerSource(queue: .global())
             timer.schedule(deadline: .now() + 0.8)
             timer.setEventHandler {
-                lock.lock(); let alreadyDone = resolved; if !alreadyDone { resolved = true }
-                lock.unlock()
-                if !alreadyDone {
+                if answer.claim() {
                     conn.cancel()
                     DispatchQueue.main.async {
                         results.append((port, false)); results.sort { $0.0 < $1.0 }
@@ -896,12 +902,9 @@ private struct PortScanDashCard: View {
             }
             timer.resume()
             conn.stateUpdateHandler = { st in
-                lock.lock(); let already = resolved
-                lock.unlock()
                 switch st {
                 case .ready:
-                    if !already {
-                        lock.lock(); resolved = true; lock.unlock()
+                    if answer.claim() {
                         timer.cancel()
                         conn.cancel()
                         DispatchQueue.main.async {
@@ -910,8 +913,7 @@ private struct PortScanDashCard: View {
                         }
                     }
                 case .failed, .cancelled:
-                    if !already {
-                        lock.lock(); resolved = true; lock.unlock()
+                    if answer.claim() {
                         timer.cancel()
                         DispatchQueue.main.async {
                             results.append((port, false)); results.sort { $0.0 < $1.0 }
@@ -923,6 +925,21 @@ private struct PortScanDashCard: View {
             }
             conn.start(queue: .global())
         }
+    }
+}
+
+/// A flag that only the first caller can claim, checked and set under one
+/// lock so two racing callers can't both win.
+final class DashOnce: @unchecked Sendable {
+    private let lock = NSLock()
+    private var claimed = false
+
+    /// True for the first call only.
+    func claim() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if claimed { return false }
+        claimed = true
+        return true
     }
 }
 
@@ -1028,7 +1045,7 @@ private struct SubnetDashCard: View {
                 }
             } else {
                 Text("Enter an IPv4 address with /CIDR prefix.")
-                    .font(.system(size: 10)).foregroundStyle(NS.text4)
+                    .font(.system(size: 10)).foregroundStyle(NS.text3)
             }
         }
     }
@@ -1104,10 +1121,10 @@ private struct BGPDashCard: View {
                     .font(.system(size: 9, design: .monospaced))
                     .foregroundStyle(NS.text3)
             } else if let err = model.errorMessage {
-                Text(err).font(.system(size: 10)).foregroundStyle(NS.red)
+                Text(err).font(.system(size: 10)).foregroundStyle(NS.readable(NS.red, on: NS.bg2))
             } else {
                 Text("Enter an IPv4 address.")
-                    .font(.system(size: 10)).foregroundStyle(NS.text4)
+                    .font(.system(size: 10)).foregroundStyle(NS.text3)
             }
         }
     }
@@ -1151,7 +1168,7 @@ private struct BandwidthDashCard: View {
                 Button("Open ›") { selectedTab = .bandwidth }
                     .buttonStyle(.borderless)
                     .controlSize(.small)
-                    .tint(NS.amber)
+                    .tint(NS.readable(NS.amber, on: NS.bg2))
             }
             HStack(spacing: 0) {
                 MiniSparkline(values: monitor.rxHistory, color: NS.green, ink: .primary)
@@ -1216,7 +1233,7 @@ private struct WiFiDashCard: View {
                 Button("Open ›") { selectedTab = .wifi }
                     .buttonStyle(.borderless)
                     .controlSize(.small)
-                    .tint(NS.amber)
+                    .tint(NS.readable(NS.amber, on: NS.bg2))
             }
         }
         .onAppear { refresh(); start() }
@@ -1370,7 +1387,7 @@ private struct AlertsDashCard: View {
                     Button("Open ›") { selectedTab = .bandwidth }
                         .buttonStyle(.borderless)
                         .controlSize(.small)
-                        .tint(NS.amber)
+                        .tint(NS.readable(NS.amber, on: NS.bg2))
                 }
             }
         }
@@ -1420,6 +1437,9 @@ private struct TracerouteDashCard: View {
     @State private var summary = "—"
     @State private var running = false
     @State private var process: Process?
+    /// Bumped by each start. Output from an older run is dropped, so a quick
+    /// Stop and Trace never mixes the old run's hops into the new one.
+    @State private var runID = 0
     private var themeMgr = ThemeManager.shared
 
     var body: some View {
@@ -1453,17 +1473,21 @@ private struct TracerouteDashCard: View {
                 if hops.isEmpty && !running {
                     Text("No hops yet.")
                         .font(.system(size: 10))
-                        .foregroundStyle(NS.text4)
+                        .foregroundStyle(NS.text3)
                 }
             }
         }
-        .onDisappear { stop() }
+        // No stop in onDisappear: the cards sit in a lazy grid, which
+        // reports a card as gone when it's only scrolled out of view.
+        // traceroute ends on its own (12 hops, 1 s each at most).
     }
 
     private func start() {
         let target = host.trimmingCharacters(in: .whitespaces)
         guard !target.isEmpty else { return }
         ToolHistory.shared.add(.traceroute, target)
+        runID += 1
+        let run = runID
         hops.removeAll(); summary = "tracing…"; running = true
         let p = Process()
         p.launchPath = "/usr/sbin/traceroute"
@@ -1474,33 +1498,42 @@ private struct TracerouteDashCard: View {
         var buffer = ""
         let lock = NSLock()
         var unknownHost = false
+        let show: ([String]) -> Void = { lines in
+            guard !lines.isEmpty else { return }
+            DispatchQueue.main.async {
+                guard runID == run else { return }
+                hops.append(contentsOf: lines)
+                summary = "\(hops.count) hop\(hops.count == 1 ? "" : "s")"
+            }
+        }
         handle.readabilityHandler = { fh in
             let data = fh.availableData
             if data.isEmpty { return }
+            lock.lock()
             buffer += String(data: data, encoding: .utf8) ?? ""
+            var complete: [String] = []
             while let nl = buffer.firstIndex(of: "\n") {
-                let line = String(buffer[..<nl]).trimmingCharacters(in: .whitespaces)
+                complete.append(String(buffer[..<nl]))
                 buffer.removeSubrange(...nl)
-                if TracerouteDashText.isUnknownHost(line) {
-                    lock.lock(); unknownHost = true; lock.unlock()
-                    continue
-                }
-                if line.isEmpty || line.hasPrefix("traceroute") { continue }
-                DispatchQueue.main.async {
-                    hops.append(line)
-                    summary = "\(hops.count) hop\(hops.count == 1 ? "" : "s")"
-                }
             }
+            if complete.contains(where: TracerouteDashText.isUnknownHost) { unknownHost = true }
+            lock.unlock()
+            show(TracerouteDashText.hopLines(complete))
         }
         p.terminationHandler = { _ in
             handle.readabilityHandler = nil
-            // "unknown host" can arrive after the last readability call.
+            // Output still unread at exit (often the last hop, maybe without
+            // a newline) and "unknown host" can arrive after the last
+            // readability call.
             let rest = String(data: handle.readDataToEndOfFile(), encoding: .utf8) ?? ""
             lock.lock()
-            let notFound = unknownHost || rest.split(separator: "\n")
-                .contains { TracerouteDashText.isUnknownHost(String($0)) }
+            let tail = (buffer + rest).components(separatedBy: "\n")
+            buffer = ""
+            let notFound = unknownHost || tail.contains(where: TracerouteDashText.isUnknownHost)
             lock.unlock()
+            show(TracerouteDashText.hopLines(tail))
             DispatchQueue.main.async {
+                guard runID == run else { return }
                 running = false; process = nil
                 if hops.isEmpty {
                     summary = notFound ? TracerouteDashText.notFoundText(host: target) : "no response"
@@ -1520,6 +1553,13 @@ enum TracerouteDashText {
     /// traceroute's "traceroute: unknown host example.invalid" on stderr.
     static func isUnknownHost(_ line: String) -> Bool {
         line.trimmingCharacters(in: .whitespaces).hasPrefix("traceroute: unknown host")
+    }
+
+    /// The hop lines among `lines`: no blank lines, no "traceroute to ..."
+    /// header and no "unknown host" error.
+    static func hopLines(_ lines: [String]) -> [String] {
+        lines.map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("traceroute") }
     }
 
     static func notFoundText(host: String) -> String {
@@ -1586,10 +1626,10 @@ private struct GeoIPDashCard: View {
                     }
                 }
             } else if !note.isEmpty {
-                Text(note).font(.system(size: 10)).foregroundStyle(NS.red)
+                Text(note).font(.system(size: 10)).foregroundStyle(NS.readable(NS.red, on: NS.bg2))
             } else {
                 Text("Enter a public IPv4 address.")
-                    .font(.system(size: 10)).foregroundStyle(NS.text4)
+                    .font(.system(size: 10)).foregroundStyle(NS.text3)
             }
         }
     }
@@ -1656,7 +1696,6 @@ private struct WhoisDashCard: View {
     @State private var domain = "apple.com"
     @State private var lines: [String] = []
     @State private var running = false
-    @State private var process: Process?
     private var themeMgr = ThemeManager.shared
 
     var body: some View {
@@ -1688,11 +1727,13 @@ private struct WhoisDashCard: View {
                 if lines.isEmpty && !running {
                     Text("Enter a domain.")
                         .font(.system(size: 10))
-                        .foregroundStyle(NS.text4)
+                        .foregroundStyle(NS.text3)
                 }
             }
         }
-        .onDisappear { process?.terminate(); process = nil }
+        // No stop in onDisappear: the cards sit in a lazy grid, which
+        // reports a card as gone when it's only scrolled out of view. The
+        // lookup has its own time limit.
     }
 
     private func lookup() {
@@ -1700,36 +1741,39 @@ private struct WhoisDashCard: View {
         guard !target.isEmpty else { return }
         ToolHistory.shared.add(.whois, target)
         lines.removeAll(); running = true
-        let p = Process()
-        p.launchPath = "/usr/bin/whois"
-        p.arguments = [target]
-        let pipe = Pipe()
-        p.standardOutput = pipe; p.standardError = pipe
-        let handle = pipe.fileHandleForReading
-        let interesting = ["Registrar:", "Registrar URL:", "Updated Date:", "Creation Date:",
-                           "Registry Expiry Date:", "Registrar Registration Expiration Date:",
-                           "Name Server:", "Domain Status:"]
-        var collected: [String] = []
-        p.terminationHandler = { _ in
-            // Drain remaining buffer first.
-            let data = handle.readDataToEndOfFile()
-            let text = String(data: data, encoding: .utf8) ?? ""
-            for ln in text.split(separator: "\n") {
-                let s = ln.trimmingCharacters(in: .whitespaces)
-                if interesting.contains(where: { s.hasPrefix($0) }) {
-                    collected.append(s)
-                }
-            }
-            DispatchQueue.main.async {
-                lines = collected.isEmpty ? ["No registrar fields parsed — open the Whois tab for raw output."] : collected
-                running = false; process = nil
-            }
+        Task {
+            // Shell.run reads while whois runs (a reply over 64 KB can't
+            // stall it) and stops a server that never finishes.
+            let output = await Shell.run("/usr/bin/whois", args: [target],
+                                         timeout: WhoisDashText.timeout)
+            lines = WhoisDashText.lines(output)
+            running = false
         }
-        do { try p.run(); process = p } catch {
-            DispatchQueue.main.async {
-                lines = ["failed to launch whois"]; running = false
-            }
+    }
+}
+
+/// The Whois card's text. Pure, for tests.
+enum WhoisDashText {
+    /// Seconds before a whois lookup that hasn't finished is stopped.
+    static let timeout: TimeInterval = 20
+
+    private static let interesting = [
+        "Registrar:", "Registrar URL:", "Updated Date:", "Creation Date:",
+        "Registry Expiry Date:", "Registrar Registration Expiration Date:",
+        "Name Server:", "Domain Status:"]
+
+    /// The registrar fields in whois's output, or one line saying why
+    /// there are none.
+    static func lines(_ output: String) -> [String] {
+        if output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return ["No answer from the whois server. Try again later."]
         }
+        let found = output.split(separator: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { line in interesting.contains { line.hasPrefix($0) } }
+        return found.isEmpty
+            ? ["No registrar details found. Open the Whois tab for the full reply."]
+            : found
     }
 }
 
@@ -1772,10 +1816,10 @@ private struct HTTPDashCard: View {
                         .foregroundStyle(NS.text3)
                 }
             } else if !note.isEmpty {
-                Text(note).font(.system(size: 10)).foregroundStyle(NS.red).lineLimit(2)
+                Text(note).font(.system(size: 10)).foregroundStyle(NS.readable(NS.red, on: NS.bg2)).lineLimit(2)
             } else {
                 Text("Enter a URL.")
-                    .font(.system(size: 10)).foregroundStyle(NS.text4)
+                    .font(.system(size: 10)).foregroundStyle(NS.text3)
             }
         }
     }
@@ -1800,20 +1844,68 @@ private struct HTTPDashCard: View {
         guard let u = URL(string: target) else { note = "invalid URL"; return }
         ToolHistory.shared.add(.http, target)
         running = true; status = 0; note = ""
-        let start = Date()
-        URLSession.shared.dataTask(with: u) { data, response, err in
-            let elapsed = Date().timeIntervalSince(start) * 1000
+        // Same no-cache, no-cookie setup as the HTTP Probe tab, with a
+        // 30 s limit on the whole request.
+        let config = HTTPProbeView.probeSessionConfiguration()
+        config.timeoutIntervalForResource = 30
+        HTTPDashProbe.send(u, configuration: config) { response, count, elapsed, err in
             DispatchQueue.main.async {
                 running = false
-                if let http = response as? HTTPURLResponse {
+                if let http = response {
                     status = http.statusCode
-                    bytes = data?.count ?? 0
+                    bytes = count
                     elapsedMs = elapsed
                 } else if let err = err {
                     note = err.localizedDescription
                 }
             }
-        }.resume()
+        }
+    }
+}
+
+/// One request for the HTTP card. A redirect isn't followed, so the card
+/// shows the server's own 3xx answer. The body is counted, not kept.
+final class HTTPDashProbe: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    typealias Done = (HTTPURLResponse?, Int, Double, Error?) -> Void
+
+    private let lock = NSLock()
+    private let started = Date()
+    private var response: HTTPURLResponse?
+    private var bytes = 0
+    private let done: Done
+
+    init(done: @escaping Done) { self.done = done }
+
+    static func send(_ url: URL, configuration: URLSessionConfiguration, done: @escaping Done) {
+        let probe = HTTPDashProbe(done: done)
+        let session = URLSession(configuration: configuration, delegate: probe, delegateQueue: nil)
+        session.dataTask(with: url).resume()
+        // Releases the session and the probe once the request ends.
+        session.finishTasksAndInvalidate()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        lock.lock(); self.response = response as? HTTPURLResponse; lock.unlock()
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock(); bytes += data.count; lock.unlock()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let elapsed = Date().timeIntervalSince(started) * 1000
+        lock.lock(); let r = response; let n = bytes; lock.unlock()
+        done(r, n, elapsed, error)
     }
 }
 
@@ -1857,7 +1949,7 @@ private struct WoLDashCard: View {
             } else {
                 Text("Broadcasts UDP/9 magic packet on the LAN.")
                     .font(.system(size: 10))
-                    .foregroundStyle(NS.text4)
+                    .foregroundStyle(NS.text3)
             }
         }
     }
@@ -1968,6 +2060,7 @@ struct FavoritesStripView: View {
     @State private var showAddPopover = false
     @State private var newHost = ""
     @State private var newLabel = ""
+    @State private var addRefusal: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -1981,7 +2074,7 @@ struct FavoritesStripView: View {
                     .foregroundStyle(NS.text3)
                 Text(verbatim: "\(favs.items.count) of \(FavoritesManager.maxFavorites)")
                     .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(NS.text4)
+                    .foregroundStyle(NS.text3)
                 Spacer()
                 Button {
                     showAddPopover = true
@@ -2041,7 +2134,7 @@ struct FavoritesStripView: View {
                 } else {
                     Text("—")
                         .font(.system(size: 9, design: .monospaced))
-                        .foregroundStyle(NS.text4)
+                        .foregroundStyle(NS.text3)
                 }
             }
             .padding(.horizontal, 10).padding(.vertical, 7)
@@ -2102,6 +2195,14 @@ struct FavoritesStripView: View {
                 .textFieldStyle(.roundedBorder)
                 .frame(width: 240)
                 .onSubmit { commit() }
+                .onChange(of: newHost) { _, _ in addRefusal = nil }
+            if let addRefusal {
+                Text(addRefusal)
+                    .font(.system(size: 11))
+                    .foregroundStyle(NS.readable(NS.red, on: NS.bg2))
+                    .frame(width: 240, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 Spacer()
                 Button("Cancel") { showAddPopover = false }
@@ -2119,8 +2220,10 @@ struct FavoritesStripView: View {
     private func commit() {
         let host = newHost.trimmingCharacters(in: .whitespaces)
         guard !host.isEmpty else { return }
+        // Say why instead of closing as if it worked.
+        if let reason = favs.refusal(adding: host) { addRefusal = reason; return }
         favs.add(label: newLabel.isEmpty ? nil : newLabel, host: host)
-        newHost = ""; newLabel = ""
+        newHost = ""; newLabel = ""; addRefusal = nil
         showAddPopover = false
     }
 }

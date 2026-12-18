@@ -276,24 +276,23 @@ struct PacketCaptureView: View {
         let id = UUID()
         runID = id
 
-        process = Shell.stream("/usr/sbin/tcpdump", args: args,
-            onLine: { [self] line in
-                guard runID == id else { return }  // line from a stopped run
-                switch TcpdumpParser.ingest(line, into: &packets) {
-                case .packet:
-                    packetCount += 1
-                    if packets.count > maxN { packets.removeFirst() }
-                case .failure(let failure):
+        // Lines come in batches (at most ten a second), so a busy link costs
+        // one table update per batch instead of one per packet
+        process = Shell.stream("/usr/sbin/tcpdump", args: args, minimumInterval: 0.1,
+            onLines: { [self] lines in
+                guard runID == id else { return }  // lines from a stopped run
+                var rows = packets
+                let result = TcpdumpParser.ingest(lines, into: &rows, max: maxN)
+                packets = rows
+                packetCount += result.added
+                if let text = result.diagnostic { lastDiagnostic = text }
+                if let failure = result.failure {
                     if failure == .permission {
                         showPrivilegeWarning = true
                     } else {
                         captureError = TcpdumpParser.message(for: failure, filter: bpf, interface: iface)
                     }
                     stopCapture()
-                case .diagnostic(let text):
-                    lastDiagnostic = text
-                case .continuation, .ignore:
-                    break
                 }
             },
             onFinish: { [self] in
@@ -421,6 +420,26 @@ enum TcpdumpParser {
             break
         }
         return kind
+    }
+
+    /// One batch of output lines, in order. Stops at the first line that
+    /// means tcpdump can't capture, and keeps only the newest `max` rows.
+    static func ingest(_ lines: [String], into packets: inout [CapturedPacket], max: Int)
+        -> (added: Int, failure: Failure?, diagnostic: String?) {
+        var added = 0
+        var diagnostic: String?
+        var failure: Failure?
+        for line in lines {
+            switch ingest(line, into: &packets) {
+            case .packet: added += 1
+            case .diagnostic(let text): diagnostic = text
+            case .failure(let f): failure = f
+            case .continuation, .ignore: break
+            }
+            if failure != nil { break }
+        }
+        if packets.count > max { packets.removeFirst(packets.count - max) }
+        return (added, failure, diagnostic)
     }
 
     static func message(for failure: Failure, filter: String, interface: String) -> String {

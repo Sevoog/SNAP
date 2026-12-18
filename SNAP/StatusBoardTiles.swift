@@ -6,8 +6,8 @@
 // Additional attribution term (GPL-3.0 section 7(b)): see NOTICE.md
 //
 // Mirrors the Dashboard's customizable-card pattern, but scoped to the
-// Status Board's fullscreen / detachable display. The layout (which tiles
-// are visible, in what order) is persisted to UserDefaults.
+// Status Board's fullscreen / detachable display. The boards and their
+// tiles are saved by `StatusBoardLayout` in StatusBoardModel.swift.
 
 import SwiftUI
 
@@ -19,6 +19,8 @@ enum StatusTileKind: String, CaseIterable, Identifiable, Codable {
     case dnsLatency, system, topTalkers
     // v1.5.6:
     case snmpWatch
+    // v1.6.0:
+    case bigNumber, incidents
 
     var id: String { rawValue }
 
@@ -34,6 +36,8 @@ enum StatusTileKind: String, CaseIterable, Identifiable, Codable {
         case .system:     "System"
         case .topTalkers: "Top Talkers"
         case .snmpWatch:  "SNMP Watch"
+        case .bigNumber:  "Big Number"
+        case .incidents:  "Incidents"
         }
     }
 
@@ -49,6 +53,8 @@ enum StatusTileKind: String, CaseIterable, Identifiable, Codable {
         case .system:     "cpu"
         case .topTalkers: "square.stack.3d.up.fill"
         case .snmpWatch:  "rectangle.connected.to.line.below"
+        case .bigNumber:  "textformat.123"
+        case .incidents:  "list.bullet.rectangle"
         }
     }
 
@@ -64,77 +70,27 @@ enum StatusTileKind: String, CaseIterable, Identifiable, Codable {
         case .system:     "Mac uptime, CPU load, memory pressure, battery"
         case .topTalkers: "Top processes by RX/TX right now (via nettop)"
         case .snmpWatch:  "One device or port you pinned from the SNMP tab: status, uptime, live traffic"
+        case .bigNumber:  "One number, large enough to read across a room. Pick it in Edit Layout."
+        case .incidents:  "Recent alerts, network changes, and speed tests, newest first"
         }
     }
 }
 
-// MARK: - Layout (persisted)
-
-@MainActor
-final class StatusBoardLayout: ObservableObject {
-    static let shared = StatusBoardLayout()
-    private let key = "com.sevagbardakjian.snap.statusboardLayout.v1"
-
-    @Published var tiles: [StatusTileKind] = []
-
-    // v1.5.2 default — richer, ordered to match the POC-approved layout.
-    static let defaultLayout: [StatusTileKind] = [
-        .bandwidth, .wifi,
-        .latency, .alerts, .speedTest,
-        .favorites, .dnsLatency,
-        .topTalkers, .system,
-    ]
-
-    private init() { load() }
-
-    private func load() {
-        if let raw = UserDefaults.standard.array(forKey: key) as? [String], !raw.isEmpty {
-            tiles = raw.compactMap { StatusTileKind(rawValue: $0) }
-        } else {
-            tiles = Self.defaultLayout
-        }
-    }
-
-    private func save() {
-        UserDefaults.standard.set(tiles.map(\.rawValue), forKey: key)
-    }
-
-    func add(_ kind: StatusTileKind) {
-        guard !tiles.contains(kind) else { return }
-        tiles.append(kind); save()
-    }
-
-    func remove(_ kind: StatusTileKind) {
-        tiles.removeAll { $0 == kind }; save()
-    }
-
-    func move(_ kind: StatusTileKind, to targetIdx: Int) {
-        guard let fromIdx = tiles.firstIndex(of: kind) else { return }
-        let bounded = max(0, min(targetIdx, tiles.count - 1))
-        guard fromIdx != bounded else { return }
-        let item = tiles.remove(at: fromIdx)
-        tiles.insert(item, at: bounded)
-        save()
-    }
-
-    func reset() { tiles = Self.defaultLayout; save() }
-
-    func isPinned(_ kind: StatusTileKind) -> Bool { tiles.contains(kind) }
-}
-
-// MARK: - Drag-to-reorder (used in Edit Mode)
+// MARK: - Drag-to-reorder (used in Edit Layout)
 
 import UniformTypeIdentifiers
 
 struct StatusTileReorderDropDelegate: DropDelegate {
-    let target: StatusTileKind
+    let target: UUID
+    let boardID: UUID
     let layout: StatusBoardLayout
-    @Binding var draggingTile: StatusTileKind?
+    @Binding var draggingTile: UUID?
 
     func dropEntered(info: DropInfo) {
         guard let from = draggingTile, from != target else { return }
-        guard let targetIdx = layout.tiles.firstIndex(of: target) else { return }
-        layout.move(from, to: targetIdx)
+        withAnimation(.easeInOut(duration: 0.18)) {
+            layout.update { $0.moveTile(from, to: target, in: boardID) }
+        }
     }
     func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .move) }
     func performDrop(info: DropInfo) -> Bool {
@@ -145,21 +101,23 @@ struct StatusTileReorderDropDelegate: DropDelegate {
 
 extension View {
     /// Mirrors `draggableWhenEditing` from the Dashboard but for Status Board
-    /// tiles. Only attaches drag/drop when Edit Mode is on so clicks pass
+    /// tiles. Only attaches drag/drop when Edit Layout is on so clicks pass
     /// through to the tile content normally.
     @ViewBuilder
     func tileDraggableWhenEditing(_ editing: Bool,
-                                  kind: StatusTileKind,
+                                  tileID: UUID,
+                                  boardID: UUID,
                                   layout: StatusBoardLayout,
-                                  draggingTile: Binding<StatusTileKind?>) -> some View {
+                                  draggingTile: Binding<UUID?>) -> some View {
         if editing {
             self
                 .onDrag {
-                    draggingTile.wrappedValue = kind
-                    return NSItemProvider(object: kind.rawValue as NSString)
+                    draggingTile.wrappedValue = tileID
+                    return NSItemProvider(object: tileID.uuidString as NSString)
                 }
                 .onDrop(of: [.plainText], delegate:
-                    StatusTileReorderDropDelegate(target: kind,
+                    StatusTileReorderDropDelegate(target: tileID,
+                                                  boardID: boardID,
                                                   layout: layout,
                                                   draggingTile: draggingTile))
         } else {
@@ -174,20 +132,28 @@ struct StatusTileChrome<Content: View>: View {
     let kind: StatusTileKind
     let editing: Bool
     let onRemove: () -> Void
+    /// Shown instead of the kind's name (a Big Number tile names its metric).
+    var title: String? = nil
+    /// The size the edit-mode size button shows, and what it does.
+    var size: StatusTileSize? = nil
+    var onCycleSize: (() -> Void)? = nil
     let content: () -> Content
     private var themeMgr = ThemeManager.shared
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
             VStack(alignment: .leading, spacing: 14) {
-                Text(kind.title.uppercased())
+                Text((title ?? kind.title).uppercased())
                     .font(.system(size: 11, weight: .bold))
                     .tracking(1.1)
                     .foregroundStyle(NS.text3)
+                    .lineLimit(1)
                 content()
             }
             .padding(24)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            // Exactly the grid cell, whatever the content asks for: content
+            // that doesn't fit is clipped below, never pushed into the next tile
+            .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
             .background(NS.bg2)
             .overlay(
                 RoundedRectangle(cornerRadius: 14)
@@ -197,30 +163,70 @@ struct StatusTileChrome<Content: View>: View {
             .clipShape(RoundedRectangle(cornerRadius: 14))
 
             if editing {
-                Button(action: onRemove) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 22, height: 22)
-                        .background(Circle().fill(NS.red))
+                HStack(spacing: 6) {
+                    if let size, let onCycleSize, kind.sizes.count > 1 {
+                        Button(action: onCycleSize) {
+                            Text(verbatim: size.label)
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .foregroundStyle(NS.text1)
+                                .padding(.horizontal, 7)
+                                .frame(height: 22)
+                                .background(Capsule().fill(NS.bg3))
+                                .overlay(Capsule().strokeBorder(NS.border))
+                        }
+                        .buttonStyle(.plain)
+                        .help("Change size (now \(size.name.lowercased()))")
+                    }
+                    Button(action: onRemove) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 22, height: 22)
+                            .background(Circle().fill(NS.red))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Remove from Status Board")
                 }
-                .buttonStyle(.plain)
                 .padding(10)
-                .help("Remove from Status Board")
             }
         }
+    }
+}
+
+// MARK: - Fill bar
+
+/// A track with a fill for a fraction (0 to 1) of whatever width the tile
+/// gives it, so a bar never makes its tile wider than its grid cell.
+struct SBFillBar: View {
+    let fraction: Double
+    let color: Color
+    var height: CGFloat = 6
+    var cornerRadius: CGFloat = 3
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                RoundedRectangle(cornerRadius: cornerRadius).fill(NS.bg3)
+                RoundedRectangle(cornerRadius: cornerRadius).fill(color)
+                    .frame(width: geo.size.width * max(0, min(1, fraction.isFinite ? fraction : 0)))
+            }
+        }
+        .frame(height: height)
+        .frame(minWidth: 24, maxWidth: .infinity)
     }
 }
 
 // MARK: - Tile dispatcher
 
 struct StatusTileBody: View {
-    let kind: StatusTileKind
+    let tile: StatusBoardTile
     @ObservedObject var bwMonitor: BandwidthDashMonitor
+    /// Saves a Big Number tile's metric.
+    var onPickMetric: (BigNumberMetric) -> Void = { _ in }
     private var themeMgr = ThemeManager.shared
 
     var body: some View {
-        switch kind {
+        switch tile.kind {
         case .bandwidth:  SBBandwidthTile(bwMonitor: bwMonitor)
         case .wifi:       SBWiFiTile()
         case .alerts:     SBAlertsTile()
@@ -231,6 +237,9 @@ struct StatusTileBody: View {
         case .system:     SBSystemTile()
         case .topTalkers: SBTopTalkersTile()
         case .snmpWatch:  SBSNMPWatchTile()
+        case .bigNumber:  SBBigNumberTile(metric: tile.metric ?? .download, bwMonitor: bwMonitor,
+                                          onPick: onPickMetric)
+        case .incidents:  SBIncidentsTile()
         }
     }
 }
@@ -377,27 +386,58 @@ private struct SBBandwidthTile: View {
     @State private var totalRxBytes: UInt64 = 0
     @State private var totalTxBytes: UInt64 = 0
     @State private var lastSampleAt = Date()
+    @Environment(\.statusTileSize) private var tileSize
 
     var body: some View {
+        Group {
+            if tileSize == .small {
+                numbersOnly
+            } else {
+                full
+            }
+        }
+        .onAppear {
+            bwMonitor.start()
+            sessionStart = Date()
+        }
+        .onChange(of: bwMonitor.rxHistory) { updatePeaksAndTotals() }
+    }
+
+    /// A 1x1 tile: just the two rates, stacked.
+    private var numbersOnly: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            rate("↓ RX", bwMonitor.rxRateStr, NS.green, alignment: .leading)
+            rate("↑ TX", bwMonitor.txRateStr, NS.blue, alignment: .leading)
+            Spacer(minLength: 0)
+            Text(verbatim: bwMonitor.interfaceLabel)
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(NS.text3)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func rate(_ label: String, _ value: String, _ color: Color,
+                      alignment: HorizontalAlignment) -> some View {
+        VStack(alignment: alignment, spacing: 2) {
+            Text(label).font(.system(size: 10, weight: .semibold)).tracking(0.5)
+                .foregroundStyle(NS.text3)
+            Text(verbatim: value)
+                .font(.system(size: 32, weight: .heavy, design: .monospaced))
+                .foregroundStyle(color)
+                .lineLimit(1).minimumScaleFactor(0.6)
+                .livingNumber(value)
+        }
+    }
+
+    /// 2x1 and up: rates, the chart, peaks, and session totals. The chart
+    /// takes the extra height of a 2x2 tile.
+    private var full: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("↓ RX").font(.system(size: 10, weight: .semibold)).tracking(0.5)
-                        .foregroundStyle(NS.text3)
-                    Text(verbatim: bwMonitor.rxRateStr)
-                        .font(.system(size: 32, weight: .heavy, design: .monospaced))
-                        .foregroundStyle(NS.green)
-                        .lineLimit(1).minimumScaleFactor(0.6)
-                }
+                rate("↓ RX", bwMonitor.rxRateStr, NS.green, alignment: .leading)
                 Spacer()
-                VStack(alignment: .trailing, spacing: 2) {
-                    Text("TX ↑").font(.system(size: 10, weight: .semibold)).tracking(0.5)
-                        .foregroundStyle(NS.text3)
-                    Text(verbatim: bwMonitor.txRateStr)
-                        .font(.system(size: 32, weight: .heavy, design: .monospaced))
-                        .foregroundStyle(NS.blue)
-                        .lineLimit(1).minimumScaleFactor(0.6)
-                }
+                rate("TX ↑", bwMonitor.txRateStr, NS.blue, alignment: .trailing)
             }
 
             ZStack {
@@ -409,27 +449,24 @@ private struct SBBandwidthTile: View {
             HStack {
                 Text(verbatim: "Peak ↓ \(fmtRate(peakRx))")
                     .font(.system(size: 9, design: .monospaced))
-                    .foregroundStyle(NS.text4)
+                    .foregroundStyle(NS.text3)
                 Spacer()
                 Text(verbatim: "Peak ↑ \(fmtRate(peakTx))")
                     .font(.system(size: 9, design: .monospaced))
-                    .foregroundStyle(NS.text4)
+                    .foregroundStyle(NS.text3)
             }
 
             HStack(spacing: 14) {
                 cell("Session ↓", ByteFormat.size(totalRxBytes), NS.green)
                 cell("Session ↑", ByteFormat.size(totalTxBytes), NS.blue)
-                cell("Uptime", uptimeStr, NS.text1)
-                cell("Iface", "en0 · Wi-Fi", NS.text1)
+                // How long the session totals cover. Mac uptime is on
+                // the System tile.
+                cell("Session time", sessionStr, NS.text1)
+                cell("Iface", bwMonitor.interfaceLabel, NS.text1)
             }
             .padding(.top, 8)
             .overlay(Divider().background(NS.border), alignment: .top)
         }
-        .onAppear {
-            bwMonitor.start()
-            sessionStart = Date()
-        }
-        .onChange(of: bwMonitor.rxHistory) { updatePeaksAndTotals() }
     }
 
     private func cell(_ k: String, _ v: String, _ color: Color) -> some View {
@@ -441,7 +478,7 @@ private struct SBBandwidthTile: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var uptimeStr: String {
+    private var sessionStr: String {
         let s = Int(Date().timeIntervalSince(sessionStart))
         if s < 60 { return "\(s)s" }
         if s < 3600 { return "\(s/60)m" }
@@ -501,6 +538,7 @@ private struct SBWiFiTile: View {
                         Text(verbatim: "\(qualityScore)")
                             .font(.system(size: 19, weight: .heavy, design: .monospaced))
                             .foregroundStyle(qualityColor)
+                            .livingNumber(qualityScore)
                         Text("QUALITY")
                             .font(.system(size: 8, weight: .bold)).tracking(0.5)
                             .foregroundStyle(NS.text3)
@@ -588,6 +626,29 @@ private struct SBWiFiTile: View {
     }
 }
 
+/// The System Health tile's alert timeline. Pure, for tests.
+enum HealthTimeline {
+    /// `count` buckets over the last `hours`, oldest first: (bar height
+    /// 3 to 24 px, severity 0 quiet, 1 warning, 2 severe). Only real alerts
+    /// raise a bar; quiet buckets all stay at the 3 px baseline.
+    static func buckets(events: [AlertEvent], count: Int, hours: Double,
+                        now: Date) -> [(Int, Int)] {
+        guard count > 0 else { return [] }
+        let span = hours * 3600
+        let bucketSize = span / Double(count)
+        var out: [(Int, Int)] = Array(repeating: (3, 0), count: count)
+        for ev in events.prefix(50) {
+            let delta = now.timeIntervalSince(ev.date)
+            guard delta >= 0, delta <= span else { continue }
+            let idx = Swift.max(0, Swift.min(count - 1, count - 1 - Int(delta / bucketSize)))
+            let severe = ev.value > (ev.metric.severeThreshold ?? .greatestFiniteMagnitude)
+            out[idx].0 = Swift.max(out[idx].0, severe ? 24 : 14)
+            out[idx].1 = Swift.max(out[idx].1, severe ? 2 : 1)
+        }
+        return out
+    }
+}
+
 // ─── SYSTEM HEALTH — composite score + timeline + clean-for
 private struct SBAlertsTile: View {
     @ObservedObject private var alerts = AlertManager.shared
@@ -608,6 +669,7 @@ private struct SBAlertsTile: View {
                         Text(verbatim: assessment.score.map(String.init) ?? "—")
                             .font(.system(size: 24, weight: .heavy, design: .monospaced))
                             .foregroundStyle(scoreColor)
+                            .livingNumber(assessment.score)
                         Text("SCORE").font(.system(size: 8, weight: .bold))
                             .tracking(0.5).foregroundStyle(NS.text3)
                     }
@@ -658,12 +720,12 @@ private struct SBAlertsTile: View {
         }
     }
 
-    // 48 buckets covering ~4h; each is proportional to that period's alert
-    // density. For a first pass we synthesize the shape from recent event
-    // timestamps — heights vary but no bar exceeds 60% at rest.
+    // 48 buckets covering 4 hours, from the recent alerts. A quiet period
+    // is a flat, low green bar.
     private var timelineStrip: some View {
         HStack(spacing: 2) {
-            let buckets = alertBuckets(count: 48, hours: 4)
+            let buckets = HealthTimeline.buckets(events: alerts.recentEvents,
+                                                 count: 48, hours: 4, now: Date())
             ForEach(0..<buckets.count, id: \.self) { i in
                 let (h, sev) = buckets[i]
                 RoundedRectangle(cornerRadius: 1.5)
@@ -673,25 +735,6 @@ private struct SBAlertsTile: View {
             }
         }
         .frame(height: 26)
-    }
-
-    private func alertBuckets(count: Int, hours: Double) -> [(Int, Int)] {
-        // (height 3…24 px, severity 0=quiet, 1=warn, 2=bad)
-        let now = Date()
-        let span = hours * 3600
-        let bucketSize = span / Double(count)
-        var out: [(Int, Int)] = Array(repeating: (3, 0), count: count)
-        // Idle animation: a very-low baseline so it doesn't look dead
-        for i in 0..<count { out[i].0 = 3 + (i % 5) }
-        for ev in alerts.recentEvents.prefix(50) {
-            let delta = now.timeIntervalSince(ev.date)
-            guard delta >= 0, delta <= span else { continue }
-            let idx = Swift.max(0, Swift.min(count - 1, count - 1 - Int(delta / bucketSize)))
-            let severe = ev.value > (ev.metric.severeThreshold ?? .greatestFiniteMagnitude)
-            out[idx].0 = Swift.max(out[idx].0, severe ? 24 : 14)
-            out[idx].1 = Swift.max(out[idx].1, severe ? 2 : 1)
-        }
-        return out
     }
 
     private func sevColor(_ sev: Int) -> Color {
@@ -741,20 +784,55 @@ private extension AlertMetric {
 }
 
 // ─── FAVORITES — kept from v1.5.1, unchanged
+/// How many favorites the Favorites tile lists, so the Add button always
+/// fits inside the tile.
+enum FavoritesTileFit {
+    /// One favorite's row (two lines of text) plus the spacing below it
+    static let rowPitch: CGFloat = 37
+    /// The Add button's line
+    static let footerHeight: CGFloat = 30
+
+    static func rows(height: CGFloat, cap: Int) -> Int {
+        guard height.isFinite else { return max(1, cap) }
+        let n = Int(((height - footerHeight) / rowPitch).rounded(.down))
+        return max(1, min(cap, n))
+    }
+}
+
 private struct SBFavoritesTile: View {
     @ObservedObject private var favs = FavoritesManager.shared
     private var themeMgr = ThemeManager.shared
     @State private var showAdd = false
     @State private var newHost = ""
     @State private var newLabel = ""
+    @State private var addRefusal: String?
     @State private var hoveredID: UUID? = nil
+    @Environment(\.statusTileSize) private var tileSize
+
+    /// One favorite's row (two lines of text) plus the spacing below it,
+    /// and the Add button's line.
+    static let rowPitch: CGFloat = 37
+    static let footerHeight: CGFloat = 30
+
+    /// How many favorites fit in a tile this tall, above the Add button.
+    static func rowsThatFit(height: CGFloat, cap: Int) -> Int {
+        let n = Int(((height - footerHeight) / rowPitch).rounded(.down))
+        return max(1, min(cap, n))
+    }
 
     var body: some View {
+        GeometryReader { geo in
+            list(fitting: FavoritesTileFit.rows(height: geo.size.height, cap: tileSize.rows > 1 ? 12 : 6))
+        }
+        .popover(isPresented: $showAdd, arrowEdge: .bottom) { addPopover }
+    }
+
+    private func list(fitting shown: Int) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             if favs.items.isEmpty {
                 emptyState
             } else {
-                ForEach(favs.items.prefix(6)) { fav in
+                ForEach(favs.items.prefix(shown)) { fav in
                     let st = favs.status[fav.id]
                     let hist = favs.history[fav.id] ?? []
                     let hovered = hoveredID == fav.id
@@ -797,11 +875,19 @@ private struct SBFavoritesTile: View {
                     .hostMenu(fav.host)
                 }
                 Spacer(minLength: 0)
-                addButton
+                HStack {
+                    addButton
+                    Spacer()
+                    if favs.items.count > shown {
+                        Text(verbatim: "+\(favs.items.count - shown) more")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(NS.text3)
+                            .help("Make the tile taller to see them all")
+                    }
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .popover(isPresented: $showAdd, arrowEdge: .bottom) { addPopover }
     }
 
     private var emptyState: some View {
@@ -825,6 +911,14 @@ private struct SBFavoritesTile: View {
             TextField("Label (e.g. Home router)", text: $newLabel).textFieldStyle(.roundedBorder).frame(width: 240)
             TextField("Host or IP (e.g. 192.168.1.1)", text: $newHost).textFieldStyle(.roundedBorder).frame(width: 240)
                 .onSubmit { commit() }
+                .onChange(of: newHost) { _, _ in addRefusal = nil }
+            if let addRefusal {
+                Text(addRefusal)
+                    .font(.system(size: 11))
+                    .foregroundStyle(NS.readable(NS.red, on: NS.bg2))
+                    .frame(width: 240, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 Spacer()
                 Button("Cancel") { showAdd = false }.controlSize(.small)
@@ -837,15 +931,17 @@ private struct SBFavoritesTile: View {
     private func commit() {
         let host = newHost.trimmingCharacters(in: .whitespaces)
         guard !host.isEmpty else { return }
+        // Say why instead of closing as if it worked.
+        if let reason = favs.refusal(adding: host) { addRefusal = reason; return }
         favs.add(label: newLabel.isEmpty ? nil : newLabel, host: host)
-        newHost = ""; newLabel = ""; showAdd = false
+        newHost = ""; newLabel = ""; addRefusal = nil; showAdd = false
     }
     private func color(for st: FavoriteStatus?) -> Color {
         switch st?.state {
         case .ok:   return NS.green
         case .slow: return NS.amber
         case .bad:  return NS.red
-        default:    return NS.text4
+        default:    return NS.text3
         }
     }
     private func rttText(_ st: FavoriteStatus?) -> String {
@@ -870,6 +966,7 @@ private struct SBLatencyTile: View {
                             .font(.system(size: 26, weight: .heavy, design: .monospaced))
                             .foregroundStyle(ringColor)
                             .lineLimit(1).minimumScaleFactor(0.6)
+                            .livingNumber(ringNumber)
                         Text("ms").font(.system(size: 10)).foregroundStyle(NS.text3)
                     }
                 }
@@ -885,7 +982,7 @@ private struct SBLatencyTile: View {
                         .frame(height: 34)
                     Text(verbatim: "\(mon.latencyHistory.count) samples · \(spanText)")
                         .font(.system(size: 9, design: .monospaced))
-                        .foregroundStyle(NS.text4)
+                        .foregroundStyle(NS.text3)
                 }
             }
             HStack(spacing: 14) {
@@ -1031,6 +1128,7 @@ private struct SBSpeedTestTile: View {
                 Text(verbatim: v)
                     .font(.system(size: 20, weight: .heavy, design: .monospaced))
                     .foregroundStyle(color)
+                    .livingNumber(v)
                 Text(u).font(.system(size: 9)).foregroundStyle(NS.text3)
             }
         }
@@ -1060,14 +1158,8 @@ private struct SBDNSLatencyTile: View {
                             .foregroundStyle(NS.text3)
                     }
                     .frame(width: 96, alignment: .leading)
-                    ZStack(alignment: .leading) {
-                        RoundedRectangle(cornerRadius: 4)
-                            .fill(NS.bg3)
-                            .frame(height: 8)
-                        RoundedRectangle(cornerRadius: 4)
-                            .fill(barColor(ms: ms, failed: failed))
-                            .frame(width: barWidth(ms: ms), height: 8)
-                    }
+                    SBFillBar(fraction: barFraction(ms: ms), color: barColor(ms: ms, failed: failed),
+                              height: 8, cornerRadius: 4)
                     Text(verbatim: valText(ms: ms, failed: failed))
                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
                         .foregroundStyle(barColor(ms: ms, failed: failed))
@@ -1076,11 +1168,12 @@ private struct SBDNSLatencyTile: View {
             }
             Spacer(minLength: 0)
         }
+        .onAppear { dns.sampler.viewAppeared() }
+        .onDisappear { dns.sampler.viewDisappeared() }
     }
-    private func barWidth(ms: Double?) -> CGFloat {
+    private func barFraction(ms: Double?) -> Double {
         guard let ms else { return 0 }
-        // 200ms fills the bar visually — anything worse pins at 100%
-        return min(CGFloat(ms / 200) * 200, 200)
+        return ms / 200   // 200 ms fills the bar; anything slower pins at full
     }
     private func barColor(ms: Double?, failed: Bool) -> Color {
         if failed || ms == nil { return NS.red }
@@ -1116,17 +1209,17 @@ private struct SBSystemTile: View {
                    batteryColor)
             Spacer(minLength: 0)
         }
+        .onAppear { sys.sampler.viewAppeared() }
+        .onDisappear { sys.sampler.viewDisappeared() }
     }
     private func sysRow(_ k: String, _ pct: Double, _ vText: String, _ color: Color) -> some View {
         HStack(spacing: 8) {
             Text(k).font(.system(size: 10, weight: .bold)).tracking(0.5).foregroundStyle(NS.text3).frame(width: 62, alignment: .leading)
-            ZStack(alignment: .leading) {
-                RoundedRectangle(cornerRadius: 3).fill(NS.bg3).frame(height: 6)
-                RoundedRectangle(cornerRadius: 3).fill(color).frame(width: max(0, min(1, pct / 100)) * 200, height: 6)
-            }
-            .frame(maxWidth: .infinity)
+            SBFillBar(fraction: pct / 100, color: color, height: 6, cornerRadius: 3)
             Text(verbatim: vText).font(.system(size: 11, weight: .semibold, design: .monospaced))
-                .foregroundStyle(NS.text1).frame(minWidth: 82, alignment: .trailing)
+                .foregroundStyle(NS.text1)
+                .lineLimit(1).minimumScaleFactor(0.75)
+                .layoutPriority(1)
         }
     }
     private var uptimeStr: String {
@@ -1181,8 +1274,8 @@ private struct SBTopTalkersTile: View {
             }
             if tt.talkers.isEmpty {
                 VStack(spacing: 8) {
-                    Image(systemName: "hourglass").font(.system(size: 32)).foregroundStyle(NS.text4)
-                    Text("Sampling processes…")
+                    Image(systemName: emptyIcon).font(.system(size: 32)).foregroundStyle(NS.text4)
+                    Text(emptyText)
                         .font(.system(size: 12)).foregroundStyle(NS.text3)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1193,6 +1286,20 @@ private struct SBTopTalkersTile: View {
                 Spacer(minLength: 0)
             }
         }
+        .onAppear { tt.sampler.viewAppeared() }
+        .onDisappear { tt.sampler.viewDisappeared() }
+    }
+    /// Before the first sample: sampling. After an error: no data. After a
+    /// good sample with nothing moving: no activity.
+    private var emptyText: String {
+        if tt.lastRefresh == nil { return "Sampling processes…" }
+        if tt.errorNote != nil { return "No data" }
+        return "No network activity"
+    }
+    private var emptyIcon: String {
+        if tt.lastRefresh == nil { return "hourglass" }
+        if tt.errorNote != nil { return "exclamationmark.triangle" }
+        return "moon.zzz"
     }
     private func talkerRow(_ t: TopTalkersMonitor.Talker) -> some View {
         let maxRate = tt.talkers.map { max($0.rxRate, $0.txRate) }.max() ?? 1
@@ -1206,7 +1313,7 @@ private struct SBTopTalkersTile: View {
                     .font(.system(size: 9, design: .monospaced))
                     .foregroundStyle(NS.text3)
             }
-            .frame(width: 128, alignment: .leading)
+            .frame(width: 110, alignment: .leading)
             VStack(spacing: 2) {
                 bar(rate: t.rxRate, max: maxRate, color: NS.green, label: "↓")
                 bar(rate: t.txRate, max: maxRate, color: NS.blue,  label: "↑")
@@ -1216,16 +1323,12 @@ private struct SBTopTalkersTile: View {
     private func bar(rate: Double, max maxRate: Double, color: Color, label: String) -> some View {
         HStack(spacing: 6) {
             Text(label).font(.system(size: 9, design: .monospaced)).foregroundStyle(NS.text3).frame(width: 12)
-            ZStack(alignment: .leading) {
-                RoundedRectangle(cornerRadius: 2).fill(NS.bg3).frame(height: 6)
-                RoundedRectangle(cornerRadius: 2).fill(color)
-                    .frame(width: maxRate > 0 ? CGFloat(rate / maxRate) * 160 : 0, height: 6)
-            }
-            .frame(maxWidth: .infinity)
+            SBFillBar(fraction: maxRate > 0 ? rate / maxRate : 0, color: color, height: 6, cornerRadius: 2)
             Text(verbatim: ByteFormat.rate(UInt64(rate)))
                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
                 .foregroundStyle(NS.text2)
-                .frame(minWidth: 66, alignment: .trailing)
+                .lineLimit(1)
+                .frame(minWidth: 58, alignment: .trailing)
         }
     }
 }
@@ -1234,12 +1337,21 @@ private struct SBTopTalkersTile: View {
 
 struct AddStatusTileSheet: View {
     @ObservedObject var layout: StatusBoardLayout
+    let boardID: UUID
     @Environment(\.dismiss) private var dismiss
+
+    private var board: StatusBoard? { layout.doc.board(boardID) }
+
+    /// A kind that's already on this board can't be added again, except
+    /// Big Number.
+    private func isPinned(_ kind: StatusTileKind) -> Bool {
+        !kind.allowsMany && board?.contains(kind) == true
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("Add tile to Status Board")
+                Text(verbatim: "Add a tile to \(board?.name ?? "this board")")
                     .font(.system(size: 14, weight: .semibold))
                 Spacer()
                 Button { dismiss() } label: {
@@ -1248,6 +1360,7 @@ struct AddStatusTileSheet: View {
                         .foregroundStyle(NS.text3)
                 }
                 .buttonStyle(.plain)
+                .help("Close")
             }
             .padding(.horizontal, 16).padding(.vertical, 12)
             .background(NS.bg0)
@@ -1257,7 +1370,10 @@ struct AddStatusTileSheet: View {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 240), spacing: 10)], spacing: 10) {
                     ForEach(StatusTileKind.allCases) { kind in
                         Button {
-                            if !layout.isPinned(kind) { layout.add(kind) }
+                            guard !isPinned(kind) else { return }
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                layout.update { $0.addTile(kind, to: boardID) }
+                            }
                         } label: {
                             HStack(spacing: 11) {
                                 Image(systemName: kind.icon)
@@ -1274,9 +1390,10 @@ struct AddStatusTileSheet: View {
                                         .font(.system(size: 10))
                                         .foregroundStyle(NS.text3)
                                         .lineLimit(1)
+                                        .help(kind.desc)
                                 }
                                 Spacer(minLength: 0)
-                                if layout.isPinned(kind) {
+                                if isPinned(kind) {
                                     Image(systemName: "checkmark.circle.fill")
                                         .font(.system(size: 12))
                                         .foregroundStyle(NS.green)
@@ -1288,14 +1405,14 @@ struct AddStatusTileSheet: View {
                             .clipShape(RoundedRectangle(cornerRadius: 8))
                         }
                         .buttonStyle(.plain)
-                        .opacity(layout.isPinned(kind) ? 0.55 : 1.0)
-                        .disabled(layout.isPinned(kind))
+                        .opacity(isPinned(kind) ? 0.55 : 1.0)
+                        .disabled(isPinned(kind))
                     }
                 }
                 .padding(16)
             }
         }
-        .frame(width: 560, height: 380)
+        .frame(width: 560, height: 420)
         .background(NS.bg1)
     }
 }

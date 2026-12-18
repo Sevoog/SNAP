@@ -353,8 +353,8 @@ struct SNMPBoardWatchEnvironment {
         return SNMPBoardWatchEnvironment(
             defaults: .standard,
             isBoardShowing: { board.isPresented || board.isDetached },
-            boardHasTile: { layout.tiles.contains(.snmpWatch) },
-            addTileToBoard: { layout.add(.snmpWatch) },
+            boardHasTile: { layout.contains(.snmpWatch) },
+            addTileToBoard: { layout.addToMainBoard(.snmpWatch) },
             boardChanges: board.objectWillChange.map { _ in () }
                 .merge(with: layout.objectWillChange.map { _ in () })
                 .eraseToAnyPublisher(),

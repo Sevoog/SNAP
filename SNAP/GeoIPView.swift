@@ -452,7 +452,7 @@ struct GeoIPView: View {
                 .foregroundStyle(NS.text3)
             Text("Map view requires macOS 14+")
                 .font(.system(size: 10))
-                .foregroundStyle(NS.text4)
+                .foregroundStyle(NS.text3)
                 .padding(.top, 4)
             Spacer()
         }

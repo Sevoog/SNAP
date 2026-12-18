@@ -205,7 +205,9 @@ struct DHCPLeaseView: View {
             let result = await Self.fetchAll()
             await MainActor.run {
                 self.leases = result
-                if selectedIface == nil { selectedIface = result.first?.iface }
+                selectedIface = DHCPHelper.leaseToShow(current: selectedIface,
+                                                      available: result.map(\.iface),
+                                                      primary: RouteInfo.defaultInterface())
                 isLoading = false
             }
         }
@@ -218,11 +220,7 @@ struct DHCPLeaseView: View {
         var out: [DHCPLease] = []
         for iface in candidates {
             let raw = await Shell.run("/usr/sbin/ipconfig", args: ["getpacket", iface])
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty || trimmed.lowercased().contains("not bound") || trimmed == "<none>" {
-                continue
-            }
-            out.append(parseDHCPPacket(iface: iface, raw: trimmed))
+            if let lease = parseDHCPPacket(iface: iface, raw: raw) { out.append(lease) }
         }
         return out
     }
@@ -240,80 +238,24 @@ struct DHCPLeaseView: View {
         return out.sorted()
     }
 
-    private static func parseDHCPPacket(iface: String, raw: String) -> DHCPLease {
-        var lease = DHCPLease(iface: iface, raw: raw, hasLease: true)
-
-        // ipconfig getpacket emits a header (op, htype, …) then "options:" with
-        // semi-structured fields. We grep for the named DHCP option fields.
-
-        if let m = matchScalar(raw, key: "yiaddr") { lease.yiaddr = m }
-
-        for line in raw.split(separator: "\n").map(String.init) {
-            let t = line.trimmingCharacters(in: .whitespaces)
-
-            if t.hasPrefix("server_identifier"),
-               let v = capture(t, after: ":") { lease.serverIdentifier = v }
-            else if t.hasPrefix("router"),
-                    let v = capture(t, after: ":") { lease.router = v.components(separatedBy: ",").first?.trimmingCharacters(in: .whitespaces) }
-            else if t.hasPrefix("subnet_mask"),
-                    let v = capture(t, after: ":") { lease.subnetMask = v }
-            else if t.hasPrefix("domain_name "),
-                    let v = capture(t, after: ":") { lease.domainName = v }
-            else if t.hasPrefix("domain_name_server"),
-                    let v = capture(t, after: ":") {
-                lease.dnsServers = v.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
-            }
-            else if t.hasPrefix("lease_time"),
-                    let v = capture(t, after: ":"),
-                    let n = parseSeconds(v) { lease.leaseTime = n }
-            else if t.hasPrefix("renewal_t1_time_value"),
-                    let v = capture(t, after: ":"),
-                    let n = parseSeconds(v) { lease.renewalTime = n }
-            else if t.hasPrefix("rebinding_t2_time_value"),
-                    let v = capture(t, after: ":"),
-                    let n = parseSeconds(v) { lease.rebindingTime = n }
-        }
-
-        // Compute expiry from "lease_time" + the most recent lease file's mtime if available.
-        if let t = lease.leaseTime {
-            if let leaseDir = leaseFileMTime(iface: iface) {
-                lease.leaseExpires = leaseDir.addingTimeInterval(TimeInterval(t))
-            }
-        }
+    /// Nil when `ipconfig` reports no lease on `iface`. Parsing is shared
+    /// with Network Info (DHCPPacket in NetworkUtilities.swift).
+    private static func parseDHCPPacket(iface: String, raw: String) -> DHCPLease? {
+        guard let p = DHCPPacket.parse(raw) else { return nil }
+        var lease = DHCPLease(iface: iface,
+                              raw: raw.trimmingCharacters(in: .whitespacesAndNewlines),
+                              hasLease: true)
+        lease.yiaddr           = p.yiaddr
+        lease.serverIdentifier = p.serverIdentifier
+        lease.router           = p.router
+        lease.subnetMask       = p.subnetMask
+        lease.domainName       = p.domainName
+        lease.dnsServers       = p.dnsServers
+        lease.leaseTime        = p.leaseSeconds
+        lease.renewalTime      = p.renewalSeconds
+        lease.rebindingTime    = p.rebindingSeconds
+        lease.leaseExpires     = DHCPHelper.leaseExpiry(iface: iface, leaseSeconds: p.leaseSeconds)
         return lease
-    }
-
-    private static func leaseFileMTime(iface: String) -> Date? {
-        let path = "/var/db/dhcpclient/leases/\(iface).plist"
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
-              let date = attrs[.modificationDate] as? Date else { return nil }
-        return date
-    }
-
-    private static func matchScalar(_ raw: String, key: String) -> String? {
-        for line in raw.split(separator: "\n").map(String.init) {
-            let t = line.trimmingCharacters(in: .whitespaces)
-            if t.hasPrefix("\(key) ") || t.hasPrefix("\(key)=") || t.hasPrefix("\(key):") {
-                return capture(t, after: "=") ?? capture(t, after: ":")
-            }
-        }
-        return nil
-    }
-
-    private static func capture(_ s: String, after sep: String) -> String? {
-        guard let range = s.range(of: sep) else { return nil }
-        let after = s[range.upperBound...].trimmingCharacters(in: .whitespaces)
-        // strip parens like "(ip): 1.2.3.4"
-        if let openParen = after.firstIndex(of: ")") {
-            return String(after[after.index(after: openParen)...]).trimmingCharacters(in: .whitespaces)
-        }
-        return after.isEmpty ? nil : after
-    }
-
-    private static func parseSeconds(_ v: String) -> Int? {
-        // Inputs look like "(uint32): 3600" or "3600"
-        let digits = v.split(whereSeparator: { !$0.isNumber }).last.flatMap { Int($0) }
-        return digits
     }
 
     // MARK: Export

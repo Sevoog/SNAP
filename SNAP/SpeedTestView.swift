@@ -116,6 +116,15 @@ enum SpeedTestFailure: Equatable {
     case download      // ping worked, the download didn't finish
     case upload        // the download finished, the upload didn't
 
+    /// The short version, for the Speed Test widget.
+    var widgetMessage: String {
+        switch self {
+        case .unreachable: return "Couldn't reach Cloudflare."
+        case .download:    return "The download didn't finish."
+        case .upload:      return "The upload didn't finish."
+        }
+    }
+
     func message(downloadMbps: Double) -> String {
         let after = "Check that you're online, then click Test Again. Nothing was saved to history."
         switch self {
@@ -174,6 +183,13 @@ enum InternetSpeedTest {
         return bars
     }
 
+    /// Export text for the whole history, newest first.
+    static func historyText(_ results: [SpeedResult]) -> String {
+        guard !results.isEmpty else { return "No saved speed tests." }
+        return "SNAP Speed Test History (\(results.count) \(results.count == 1 ? "test" : "tests"))\n\n"
+            + results.map(copyText(for:)).joined(separator: "\n\n")
+    }
+
     /// Copy / Export text for one finished test, stamped with when it ran.
     static func copyText(for r: SpeedResult) -> String {
         let upload = TestSize(rawValue: r.testSize)?.uploadDescription ?? ""
@@ -192,10 +208,42 @@ enum InternetSpeedTest {
     }
 }
 
+/// Paces the live readout. The network can deliver thousands of reads a
+/// second on a fast link; posting a screen update and a chart point for each
+/// one made the window sluggish. This collects bytes and gives a reading at
+/// most once per `interval`: the speed over just that stretch of time, not
+/// the whole test's bytes over the current chunk's time.
+struct LiveRateSampler {
+    /// About ten readings a second
+    static let defaultInterval: TimeInterval = 0.1
+
+    let interval: TimeInterval
+    private var windowStart: Date
+    private var windowBytes = 0
+
+    init(start: Date, interval: TimeInterval = LiveRateSampler.defaultInterval) {
+        self.windowStart = start
+        self.interval = interval
+    }
+
+    /// Adds bytes that arrived at `now`. Returns the speed in Mbps over the
+    /// stretch since the last reading once `interval` has passed, else nil.
+    mutating func add(_ bytes: Int, at now: Date) -> Double? {
+        windowBytes += bytes
+        let dt = now.timeIntervalSince(windowStart)
+        guard dt >= interval else { return nil }
+        let mbps = Double(windowBytes) * 8 / dt / 1_000_000
+        windowStart = now
+        windowBytes = 0
+        return mbps
+    }
+}
+
 // MARK: - Main View
 
 struct SpeedTestView: View {
     @StateObject private var historyStore = SpeedTestHistoryStore.shared
+    @ObservedObject private var quiet = QuietSpeedTest.shared
 
     @State private var phase: TestPhase = .idle
     @State private var provider: SpeedProvider = .cloudflare
@@ -238,10 +286,15 @@ struct SpeedTestView: View {
         case failed = "Failed"   // stopped short; `status` says why
     }
 
-    // Formatted result text for Copy/Export
-    private var resultText: String {
-        guard phase == .done, let r = lastResult else { return "No results yet." }
-        return InternetSpeedTest.copyText(for: r)
+    /// The internet test this pane just finished, for Copy / Export and
+    /// "Test Again". `phase` is shared with iPerf3, and an iPerf3 run also
+    /// ends in .done, so .done alone doesn't mean there's an internet result.
+    static func finishedInternetResult(phase: TestPhase, lastResult: SpeedResult?) -> SpeedResult? {
+        phase == .done ? lastResult : nil
+    }
+
+    private var finishedResult: SpeedResult? {
+        Self.finishedInternetResult(phase: phase, lastResult: lastResult)
     }
 
     var body: some View {
@@ -262,13 +315,22 @@ struct SpeedTestView: View {
         // kick the test off automatically so the button does what it says.
         .consumeHandoff(for: .speedTest) { value in
             guard value == ToolHandoff.autostartToken else { return }
-            guard phase != .download, phase != .upload, phase != .ping else { return }
+            guard phase != .download, phase != .upload, phase != .ping, !quiet.isRunning else { return }
             // The board tile graphs `historyStore`, which only the internet
             // test writes to — so "Run Now" means an internet test. If the
             // user left this view on the iPerf3 pane, switch back, otherwise
             // the test would run behind a pane that never shows its progress.
             if provider == .iperf { provider = .cloudflare }
             startTest()
+        }
+        // The desktop Speed Test widget shows the test's progress. On the
+        // next turn, so a failure's `status` is already set.
+        .onChange(of: phase) {
+            let p = phase.rawValue, s = status, internet = provider != .iperf
+            QuietSpeedTest.paneTestRunning = isRunning
+            DispatchQueue.main.async {
+                WidgetActions.shared.speedTestChanged(phase: p, status: s, isInternet: internet)
+            }
         }
     }
 
@@ -303,10 +365,12 @@ struct SpeedTestView: View {
 
             // Internet results only: in iPerf3 mode the iPerf3 row has its
             // own Copy/Export for the iperf3 output.
-            if phase == .done && provider.isInternetProvider {
-                ToolActionBar("Speed Test", text: { resultText },
-                    csv: { historyStore.exportCSV() },
-                    json: { historyStore.exportJSON() })
+            // This test only, in every format. The whole history has its own
+            // Export in the Test History header.
+            if let r = finishedResult, provider.isInternetProvider {
+                ToolActionBar("Speed Test", text: { InternetSpeedTest.copyText(for: r) },
+                    csv: { SpeedTestHistoryStore.csv(for: [r]) },
+                    json: { SpeedTestHistoryStore.json(for: [r]) })
             }
 
             if isRunning {
@@ -314,10 +378,15 @@ struct SpeedTestView: View {
                 Button("Stop") { testTask?.cancel(); phase = .idle; status = "Stopped" }
                     .buttonStyle(.bordered).tint(.red)
             } else if provider.isInternetProvider {
+                if quiet.isRunning {
+                    // Its result lands in Test History below when it's done
+                    Text("Running a test from the widget…").font(.caption).foregroundStyle(.secondary)
+                }
                 // ⌘Return, not plain Return: with no text field here, plain
                 // Return would also fire from the sidebar's search box.
-                Button(phase == .done || phase == .failed ? "Test Again" : "Start Test") { startTest() }
+                Button(finishedResult != nil || phase == .failed ? "Test Again" : "Start Test") { startTest() }
                     .buttonStyle(.borderedProminent).keyboardShortcut(.return)
+                    .disabled(quiet.isRunning)
             }
         }
         .padding(.horizontal, 16).padding(.vertical, 10)
@@ -338,7 +407,7 @@ struct SpeedTestView: View {
                     Text(status).font(.caption).foregroundStyle(.secondary)
                         .multilineTextAlignment(.center).padding(.horizontal)
                 }
-                if historyStore.results.isEmpty && phase == .idle { emptyState }
+                if historyStore.results.isEmpty && !isRunning && phase != .failed && finishedResult == nil { emptyState }
                 if !historyStore.results.isEmpty { historySection }
             }
             .padding(.bottom, 24)
@@ -637,6 +706,13 @@ struct SpeedTestView: View {
                 HStack {
                     Label("Test History", systemImage: "chart.bar").font(.caption.bold())
                     Spacer()
+                    // Every saved test; the toolbar's Copy / Export is just the latest one
+                    ExportButton(toolName: "Speed Test History",
+                                 getText: { InternetSpeedTest.historyText(historyStore.results) },
+                                 getCSV: { historyStore.exportCSV() },
+                                 getJSON: { historyStore.exportJSON() })
+                        .controlSize(.small)
+                        .help("Export every saved speed test")
                     Button("Clear") { confirmClear = true }
                         .font(.caption).buttonStyle(.plain).foregroundStyle(.secondary)
                 }
@@ -691,6 +767,7 @@ struct SpeedTestView: View {
     // MARK: - Internet Test Engine
 
     private func startTest() {
+        guard !quiet.isRunning else { return }   // the widget's test is using the connection
         phase = .ping; progress = 0
         downloadMbps = 0; uploadMbps = 0; pingMs = 0; jitterMs = 0
         livePoints = []; bytesTransferred = 0; totalBytesTarget = 0
@@ -758,154 +835,28 @@ struct SpeedTestView: View {
         status = failure.message(downloadMbps: downloadMbps)
     }
 
-    // MARK: - Ping
+    // MARK: - Ping, download, upload (InternetSpeedEngine, shared with the widget's quiet test)
 
-    /// nil when no request got a 2xx reply: the server couldn't be reached.
     private func measurePing(urlStr: String) async -> (Double, Double)? {
-        guard !urlStr.isEmpty, let url = URL(string: urlStr) else { return nil }
-        let session = URLSession(configuration: {
-            let c = URLSessionConfiguration.ephemeral
-            c.timeoutIntervalForRequest = 5
-            c.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-            return c
-        }())
-        defer { session.finishTasksAndInvalidate() }
-        _ = try? await session.data(for: URLRequest(url: url))   // warm-up: DNS, TCP, TLS
-        var times: [Double] = []
-        for _ in 0..<8 {
-            guard !Task.isCancelled else { break }
-            var req = URLRequest(url: url)
-            req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-            let t0 = Date()
-            // A failed request or an error reply isn't a round-trip time
-            if let (_, response) = try? await session.data(for: req), InternetSpeedTest.isSuccess(response) {
-                times.append(Date().timeIntervalSince(t0) * 1000)
-            }
-            try? await Task.sleep(nanoseconds: 80_000_000)
-        }
-        return InternetSpeedTest.pingStats(times)
+        await InternetSpeedEngine.ping(urlStr: urlStr)
     }
 
-    // MARK: - Download
-    // Uses a URLSessionDataDelegate to receive data in OS-natural chunks (~64KB-1MB each).
-    // The byte-by-byte async sequence approach caps out around 10-20 Mbps due to
-    // Swift async/await overhead per iteration. The delegate receives data as fast
-    // as the OS delivers it, giving accurate readings at 400+ Mbps.
-
-    /// nil when a chunk failed or got an error reply: the download didn't finish.
     private func measureDownload(provider: SpeedProvider, size: TestSize) async -> Double? {
-        var totalDownloaded = 0
-        let testStart = Date()
-        var sampleIndex = 0
-
-        for chunkIdx in 0..<size.chunks {
-            guard !Task.isCancelled else { break }
-            let urlStr = provider.chunkURL(index: chunkIdx, bytes: size.chunkBytes)
-            guard let url = URL(string: urlStr) else { return nil }
-
-            var req = URLRequest(url: url)
-            req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-
-            // Delegate-based download: OS delivers data in large natural chunks
-            let delegate = DownloadDelegate()
-            let session = URLSession(
-                configuration: {
-                    let c = URLSessionConfiguration.default
-                    c.timeoutIntervalForRequest = 120
-                    c.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-                    return c
-                }(),
-                delegate: delegate,
-                delegateQueue: nil   // background queue
-            )
-
-            let chunkStart = Date()
-            var chunkOK = false
-
-            // Cancelling the session on Task.cancel aborts the in-flight
-            // chunk (Stop used to wait out the full 25 MB transfer) and
-            // completes the task with an error, which fires onDone below
-            await withTaskCancellationHandler {
-                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                    delegate.onData = { bytes in
-                        totalDownloaded += bytes
-                        let elapsed   = Date().timeIntervalSince(testStart)
-                        let chunkElap = Swift.max(Date().timeIntervalSince(chunkStart), 0.001)
-                        let avg  = elapsed > 0 ? Double(totalDownloaded) * 8 / elapsed / 1_000_000 : 0
-                        let inst = Double(totalDownloaded) * 8 / chunkElap / 1_000_000
-                        let prog = 0.15 + 0.60 * Double(totalDownloaded) / Double(size.downloadBytes)
-                        sampleIndex += 1; let si = sampleIndex
-                        let transferred = totalDownloaded
-                        let statusStr = "↓ \(fmt(totalDownloaded)) · \(String(format:"%.1f", avg)) Mbps"
-                        DispatchQueue.main.async {
-                            self.bytesTransferred = transferred
-                            self.downloadMbps = avg
-                            self.progress = Swift.min(prog, 0.75)
-                            self.livePoints.append(LivePoint(index: si, mbps: inst))
-                            self.status = statusStr
-                        }
-                    }
-                    delegate.onDone = { ok in chunkOK = ok; cont.resume() }
-                    session.dataTask(with: req).resume()
-                }
-            } onCancel: {
-                session.invalidateAndCancel()
-            }
-            session.invalidateAndCancel()
-            guard chunkOK || Task.isCancelled else { return nil }
-        }
-        guard totalDownloaded > 0 || Task.isCancelled else { return nil }
-
-        let elapsed = Date().timeIntervalSince(testStart)
-        let final = elapsed > 0 ? Double(totalDownloaded) * 8 / elapsed / 1_000_000 : 0
-        if !Task.isCancelled {
-            await MainActor.run {
-                self.bytesTransferred = totalDownloaded
-                self.downloadMbps = final
-            }
-        }
-        return final
+        await InternetSpeedEngine.download(provider: provider, size: size) { show($0, download: true) }
     }
 
-    // MARK: - Upload
-
-    /// Sends size.uploadBytes in 1 MB requests. nil when a request failed or
-    /// got an error reply: the upload didn't finish.
     private func measureUpload(size: TestSize) async -> Double? {
-        guard let url = URL(string: "https://speed.cloudflare.com/__up") else { return nil }
-        let chunkSize = TestSize.uploadChunkBytes
-        let numChunks = size.uploadChunks
-        var totalUploaded = 0
-        let start = Date()
-        var si = 0
-        // One buffer, sent for every request, so memory stays at 1 MB at any test size
-        let chunk = Data((0..<chunkSize).map { _ in UInt8.random(in: 0...255) })
-        for _ in 0..<numChunks {
-            guard !Task.isCancelled else { break }
-            var req = URLRequest(url: url)
-            req.httpMethod = "POST"; req.httpBody = chunk
-            req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-            req.timeoutInterval = 30
-            req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-            guard let (_, response) = try? await URLSession.shared.data(for: req),
-                  InternetSpeedTest.isSuccess(response) else {
-                return Task.isCancelled ? 0 : nil
-            }
-            totalUploaded += chunkSize
-            let elapsed = Date().timeIntervalSince(start)
-            let mbps = elapsed > 0 ? Double(totalUploaded)*8/elapsed/1_000_000 : 0
-            let prog = 0.75 + 0.25 * Double(totalUploaded) / Double(size.uploadBytes)
-            si += 1; let sii = si
-            await MainActor.run {
-                self.uploadMbps = mbps
-                self.bytesTransferred = totalUploaded
-                self.progress = Swift.min(prog, 1.0)
-                self.livePoints.append(LivePoint(index: sii, mbps: mbps))
-                self.status = "↑ \(self.fmt(totalUploaded)) · \(String(format:"%.1f",mbps)) Mbps"
-            }
+        await InternetSpeedEngine.upload(size: size) { show($0, download: false) }
+    }
+
+    private func show(_ p: SpeedTestProgress, download: Bool) {
+        bytesTransferred = p.bytes
+        if let mbps = p.mbps {
+            if download { downloadMbps = mbps } else { uploadMbps = mbps }
         }
-        let elapsed = Date().timeIntervalSince(start)
-        return elapsed > 0 ? Double(totalUploaded)*8/elapsed/1_000_000 : 0
+        if let prog = p.progress { progress = prog }
+        if let (i, mbps) = p.sample { livePoints.append(LivePoint(index: i, mbps: mbps)) }
+        if let st = p.status { status = st }
     }
 
     // MARK: - iPerf3 LAN Test
@@ -917,7 +868,9 @@ struct SpeedTestView: View {
 
     private func runIperf() {
         let host = iperfHost.trimmingCharacters(in: .whitespaces)
-        let port = iperfPort.trimmingCharacters(in: .whitespaces)
+        // A blank Port means iperf3's default, the same as saved servers
+        // and history record; passing "" to -p would fail the run.
+        let port = IperfServerStore.port(iperfPort)
         guard !host.isEmpty else { return }
         iperfServers.recordUse(host: host, port: port)
         let directions: [IperfDirection] = iperfDirection == .both ? [.upload, .download] : [iperfDirection]
@@ -1053,6 +1006,201 @@ struct SpeedTestView: View {
     }
 }
 
+// MARK: - Internet speed test engine
+
+/// One reading from a running download or upload, delivered on the main
+/// actor. Nil fields didn't change.
+struct SpeedTestProgress: Sendable {
+    var bytes: Int
+    var mbps: Double?
+    var progress: Double?
+    /// (sample number, instant Mbps) for the live chart
+    var sample: (Int, Double)?
+    var status: String?
+}
+
+/// Cloudflare's ping, download, and upload measurements. Used by the
+/// Speed Test pane and by the widget's quiet test, which runs with no
+/// window open.
+enum InternetSpeedEngine {
+    // MARK: - Ping
+
+    /// nil when no request got a 2xx reply: the server couldn't be reached.
+    static func ping(urlStr: String) async -> (Double, Double)? {
+        guard !urlStr.isEmpty, let url = URL(string: urlStr) else { return nil }
+        let session = URLSession(configuration: {
+            let c = URLSessionConfiguration.ephemeral
+            c.timeoutIntervalForRequest = 5
+            c.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            return c
+        }())
+        defer { session.finishTasksAndInvalidate() }
+        _ = try? await session.data(for: URLRequest(url: url))   // warm-up: DNS, TCP, TLS
+        var times: [Double] = []
+        for _ in 0..<8 {
+            guard !Task.isCancelled else { break }
+            var req = URLRequest(url: url)
+            req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            let t0 = Date()
+            // A failed request or an error reply isn't a round-trip time
+            if let (_, response) = try? await session.data(for: req), InternetSpeedTest.isSuccess(response) {
+                times.append(Date().timeIntervalSince(t0) * 1000)
+            }
+            try? await Task.sleep(nanoseconds: 80_000_000)
+        }
+        return InternetSpeedTest.pingStats(times)
+    }
+
+    // MARK: - Download
+    // Uses a URLSessionDataDelegate to receive data in OS-natural chunks (~64KB-1MB each).
+    // The byte-by-byte async sequence approach caps out around 10-20 Mbps due to
+    // Swift async/await overhead per iteration. The delegate receives data as fast
+    // as the OS delivers it, giving accurate readings at 400+ Mbps.
+
+    /// nil when a chunk failed or got an error reply: the download didn't finish.
+    static func download(provider: SpeedProvider, size: TestSize,
+                         onProgress: @escaping @MainActor @Sendable (SpeedTestProgress) -> Void) async -> Double? {
+        var totalDownloaded = 0
+        let testStart = Date()
+        var sampleIndex = 0
+        var sampler = LiveRateSampler(start: testStart)
+
+        // Delegate-based download: OS delivers data in large natural chunks.
+        // One session for every chunk, so they share a connection instead
+        // of each paying for a new connection and TLS setup.
+        let delegate = DownloadDelegate()
+        let session = URLSession(
+            configuration: {
+                let c = URLSessionConfiguration.default
+                c.timeoutIntervalForRequest = 120
+                c.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+                return c
+            }(),
+            delegate: delegate,
+            delegateQueue: nil   // background queue
+        )
+        defer { session.invalidateAndCancel() }
+        let canceller = TransferCanceller()
+
+        for chunkIdx in 0..<size.chunks {
+            guard !Task.isCancelled else { break }
+            let urlStr = provider.chunkURL(index: chunkIdx, bytes: size.chunkBytes)
+            guard let url = URL(string: urlStr) else { return nil }
+
+            var req = URLRequest(url: url)
+            req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+
+            var chunkOK = false
+
+            // Cancelling the task on Task.cancel aborts the in-flight
+            // chunk (Stop used to wait out the full 25 MB transfer) and
+            // completes it with an error, which fires onDone below
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    delegate.onData = { bytes in
+                        totalDownloaded += bytes
+                        let now = Date()
+                        // At most a few screen updates a second
+                        guard let inst = sampler.add(bytes, at: now) else { return }
+                        let elapsed = now.timeIntervalSince(testStart)
+                        let avg  = elapsed > 0 ? Double(totalDownloaded) * 8 / elapsed / 1_000_000 : 0
+                        let prog = 0.15 + 0.60 * Double(totalDownloaded) / Double(size.downloadBytes)
+                        sampleIndex += 1; let si = sampleIndex
+                        let transferred = totalDownloaded
+                        let update = SpeedTestProgress(
+                            bytes: transferred, mbps: avg, progress: Swift.min(prog, 0.75),
+                            sample: (si, inst),
+                            status: "↓ \(fmt(totalDownloaded)) · \(String(format:"%.1f", avg)) Mbps")
+                        DispatchQueue.main.async {
+                            // Reads already queued when Stop came must not
+                            // replace "Stopped" with a byte count
+                            guard !canceller.isCancelled else { return }
+                            MainActor.assumeIsolated { onProgress(update) }
+                        }
+                    }
+                    delegate.onDone = { ok in chunkOK = ok; cont.resume() }
+                    let task = session.dataTask(with: req)
+                    // Stopped before it started: cancelling it now still
+                    // reports back through onDone
+                    canceller.track(task)
+                    task.resume()
+                }
+            } onCancel: {
+                canceller.cancel()
+            }
+            guard chunkOK || Task.isCancelled else { return nil }
+        }
+        guard totalDownloaded > 0 || Task.isCancelled else { return nil }
+
+        let elapsed = Date().timeIntervalSince(testStart)
+        let final = elapsed > 0 ? Double(totalDownloaded) * 8 / elapsed / 1_000_000 : 0
+        if !Task.isCancelled {
+            let update = SpeedTestProgress(bytes: totalDownloaded, mbps: final, progress: 0.75, sample: nil, status: nil)
+            await MainActor.run { onProgress(update) }
+        }
+        return final
+    }
+
+    // MARK: - Upload
+
+    /// Sends size.uploadBytes in 1 MB requests. nil when a request failed or
+    /// got an error reply: the upload didn't finish.
+    static func upload(size: TestSize,
+                       onProgress: @escaping @MainActor @Sendable (SpeedTestProgress) -> Void) async -> Double? {
+        guard let url = URL(string: "https://speed.cloudflare.com/__up") else { return nil }
+        let chunkSize = TestSize.uploadChunkBytes
+        let numChunks = size.uploadChunks
+        var totalUploaded = 0
+        let start = Date()
+        var si = 0
+        var sampler = LiveRateSampler(start: start)
+        // One buffer, sent for every request, so memory stays at 1 MB at any test size
+        let chunk = Data((0..<chunkSize).map { _ in UInt8.random(in: 0...255) })
+        for _ in 0..<numChunks {
+            guard !Task.isCancelled else { break }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"; req.httpBody = chunk
+            req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+            req.timeoutInterval = 30
+            req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            guard let (_, response) = try? await URLSession.shared.data(for: req),
+                  InternetSpeedTest.isSuccess(response) else {
+                return Task.isCancelled ? 0 : nil
+            }
+            totalUploaded += chunkSize
+            let now = Date()
+            // At most a few screen updates a second, and no wait for the
+            // main thread between requests the rest of the time
+            guard sampler.add(chunkSize, at: now) != nil else { continue }
+            let elapsed = now.timeIntervalSince(start)
+            let mbps = elapsed > 0 ? Double(totalUploaded)*8/elapsed/1_000_000 : 0
+            let prog = 0.75 + 0.25 * Double(totalUploaded) / Double(size.uploadBytes)
+            si += 1
+            let update = SpeedTestProgress(
+                bytes: totalUploaded, mbps: mbps, progress: Swift.min(prog, 1.0), sample: (si, mbps),
+                status: "↑ \(fmt(totalUploaded)) · \(String(format:"%.1f", mbps)) Mbps")
+            await MainActor.run {
+                // A request that finished just as Stop came must not
+                // replace "Stopped" with a byte count
+                guard !Task.isCancelled else { return }
+                onProgress(update)
+            }
+        }
+        let elapsed = Date().timeIntervalSince(start)
+        if !Task.isCancelled {
+            let update = SpeedTestProgress(bytes: totalUploaded, mbps: nil, progress: nil, sample: nil, status: nil)
+            await MainActor.run { onProgress(update) }
+        }
+        return elapsed > 0 ? Double(totalUploaded)*8/elapsed/1_000_000 : 0
+    }
+
+    static func fmt(_ n: Int) -> String {
+        if n >= 1_000_000_000 { return String(format:"%.1f GB", Double(n)/1e9) }
+        if n >= 1_000_000     { return String(format:"%.0f MB", Double(n)/1e6) }
+        return String(format:"%.0f KB", Double(n)/1e3)
+    }
+}
+
 // MARK: - DownloadDelegate
 // Receives data in OS-natural chunks (typically 32KB–1MB depending on link speed).
 // This is the correct way to measure high-speed connections — URLSession buffers
@@ -1062,7 +1210,9 @@ final class DownloadDelegate: NSObject, URLSessionDataDelegate {
     var onData: ((Int) -> Void)?
     /// true when the server sent a 2xx reply and the transfer ended without an error
     var onDone: ((Bool) -> Void)?
-    private var rejected = false   // delegate callbacks run one at a time on the session's queue
+    /// Set per reply: one delegate serves every chunk's request in turn.
+    /// Delegate callbacks run one at a time on the session's queue.
+    private var rejected = false
 
     func urlSession(_ session: URLSession,
                     dataTask: URLSessionDataTask,
@@ -1071,6 +1221,7 @@ final class DownloadDelegate: NSObject, URLSessionDataDelegate {
         // An error reply (429, 5xx) has a body too; cancel before it arrives
         // so those bytes never count as download speed
         if InternetSpeedTest.isSuccess(response) {
+            rejected = false
             completionHandler(.allow)
         } else {
             rejected = true
@@ -1088,6 +1239,35 @@ final class DownloadDelegate: NSObject, URLSessionDataDelegate {
                     task: URLSessionTask,
                     didCompleteWithError error: Error?) {
         onDone?(error == nil && !rejected)
+    }
+}
+
+/// Cancels the chunk in flight when the test is stopped. The download's
+/// session is shared by every chunk and stays valid until the download ends,
+/// so Stop cancels the task rather than the session (a task can't be made
+/// on a session that's already been invalidated).
+final class TransferCanceller: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: URLSessionTask?
+    private var cancelled = false
+
+    /// The task now in flight; cancelled at once if Stop already came
+    func track(_ task: URLSessionTask) {
+        lock.lock(); defer { lock.unlock() }
+        self.task = task
+        if cancelled { task.cancel() }
+    }
+
+    func cancel() {
+        lock.lock(); defer { lock.unlock() }
+        cancelled = true
+        task?.cancel()
+    }
+
+    /// True once Stop came. Screen updates queued before then check it.
+    var isCancelled: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return cancelled
     }
 }
 

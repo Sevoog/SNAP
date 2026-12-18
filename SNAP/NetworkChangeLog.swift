@@ -70,6 +70,7 @@ struct NetworkSnapshot: Equatable {
 struct NetworkChange: Codable, Identifiable, Equatable {
     enum Kind: String, Codable, CaseIterable {
         case started, connected, disconnected, wifi, interface, address, router, dns, vpnUp, vpnDown
+        case vpnAddress   // a tunnel that stayed up got a new address
 
         var title: String {
             switch self {
@@ -83,6 +84,7 @@ struct NetworkChange: Codable, Identifiable, Equatable {
             case .dns:          return "DNS"
             case .vpnUp:        return "VPN up"
             case .vpnDown:      return "VPN down"
+            case .vpnAddress:   return "VPN address"
             }
         }
 
@@ -98,6 +100,7 @@ struct NetworkChange: Codable, Identifiable, Equatable {
             case .dns:          return "person.crop.circle"
             case .vpnUp:        return "lock.shield"
             case .vpnDown:      return "lock.open"
+            case .vpnAddress:   return "lock.shield"
             }
         }
 
@@ -119,7 +122,12 @@ struct NetworkChange: Codable, Identifiable, Equatable {
         // VPN entries first: a tunnel coming or going is usually why DNS changed.
         var out: [(Kind, String)] = []
         for name in new.vpns.keys.sorted() where old.vpns[name] != new.vpns[name] {
-            out.append((.vpnUp, "\(name), \(new.vpns[name] ?? "")"))
+            let now = new.vpns[name] ?? ""
+            if let was = old.vpns[name] {
+                out.append((.vpnAddress, "\(name), \(now) (was \(was))"))
+            } else {
+                out.append((.vpnUp, "\(name), \(now)"))
+            }
         }
         for name in old.vpns.keys.sorted() where new.vpns[name] == nil {
             out.append((.vpnDown, name))

@@ -350,11 +350,17 @@ final class IperfAdvisorTests: XCTestCase {
 }
 
 final class IperfHistoryStoreTests: XCTestCase {
-    private let key = "snap_iperf_history_tests"
-    override func tearDown() { UserDefaults.standard.removeObject(forKey: key) }
+    // Its own suite, so the test never writes to SNAP's real preferences.
+    private let suite = "com.sevagbardakjian.snap.tests.iperfHistory"
+    private var defaults: UserDefaults!
+    override func setUp() {
+        defaults = UserDefaults(suiteName: suite)
+        defaults.removePersistentDomain(forName: suite)
+    }
+    override func tearDown() { defaults.removePersistentDomain(forName: suite) }
 
     func test_newestFirst_cappedAt100_persisted() {
-        let store = IperfHistoryStore(key: key)
+        let store = IperfHistoryStore(defaults: defaults)
         store.clear()
         for i in 0..<105 {
             store.add(IperfHistoryEntry(date: Date(timeIntervalSince1970: Double(i)), server: "10.0.0.2", port: "5201",
@@ -362,8 +368,8 @@ final class IperfHistoryStoreTests: XCTestCase {
         }
         XCTAssertEqual(store.entries.count, 100)
         XCTAssertEqual(store.entries.first?.receiverBps, 104)
-        XCTAssertEqual(IperfHistoryStore(key: key).entries, store.entries)
+        XCTAssertEqual(IperfHistoryStore(defaults: defaults).entries, store.entries)
         store.clear()
-        XCTAssertTrue(IperfHistoryStore(key: key).entries.isEmpty)
+        XCTAssertTrue(IperfHistoryStore(defaults: defaults).entries.isEmpty)
     }
 }

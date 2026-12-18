@@ -6,7 +6,10 @@
 // Additional attribution term (GPL-3.0 section 7(b)): see NOTICE.md
 //
 // Stores up to 10 favorite hosts (label + host string) and re-pings each one
-// every 30 seconds via a single shared `/sbin/ping -c 1 -W 1` invocation pool.
+// every 30 seconds (10 while a Status Board shows) via `/sbin/ping -c 1`,
+// but only while something shows them: the main window or a Status Board.
+// The menu bar popover doesn't show favorites, so it doesn't ping them.
+// See `FavoritesSchedule`.
 // Surfaced on the Dashboard via `FavoritesDashCard` and populated by the
 // right-click "Add to Favorites" action.
 
@@ -34,11 +37,48 @@ struct FavoriteStatus: Equatable {
     var lastChecked: Date?
 }
 
+/// What's on screen that can show favorites' status.
+struct FavoritesWatchers: Equatable {
+    var mainWindow = false
+    var popover = false
+    var inWindowBoard = false
+    var detachedBoard = false
+}
+
+/// When favorites are pinged. Pure, for tests.
+enum FavoritesSchedule {
+    /// A Status Board counts as showing when it's detached, or open in a
+    /// main window that can be seen.
+    static func boardShowing(_ w: FavoritesWatchers) -> Bool {
+        w.detachedBoard || (w.inWindowBoard && w.mainWindow)
+    }
+
+    /// Pinging runs while the main window can be seen, or a Status Board
+    /// shows: the places favorites appear. Idle in the menu bar, with or
+    /// without the popover open, favorites aren't pinged.
+    static func pings(_ w: FavoritesWatchers) -> Bool {
+        w.mainWindow || boardShowing(w)
+    }
+
+    /// Every 10 s while a Status Board shows (its tiles look live),
+    /// otherwise every 30 s.
+    static func interval(_ w: FavoritesWatchers) -> TimeInterval {
+        boardShowing(w) ? 10 : 30
+    }
+
+    /// Ping right away when the main window can be seen again or a Status
+    /// Board opens.
+    static func refreshNow(from old: FavoritesWatchers, to new: FavoritesWatchers) -> Bool {
+        (new.mainWindow && !old.mainWindow)
+            || (boardShowing(new) && !boardShowing(old))
+    }
+}
+
 @MainActor
 final class FavoritesManager: ObservableObject {
     static let shared = FavoritesManager()
     private let key = "com.sevagbardakjian.snap.favorites.v1"
-    static let maxFavorites = 10
+    nonisolated static let maxFavorites = 10
     static let maxHistorySamples = 30
 
     @Published private(set) var items: [Favorite] = []
@@ -49,10 +89,11 @@ final class FavoritesManager: ObservableObject {
 
     private var timer: Timer?
     private var currentInterval: TimeInterval = 30
+    private var watchers = FavoritesWatchers()
 
+    /// No pings until something that shows favorites appears.
     private init() {
         load()
-        startTimer()
     }
 
     // MARK: persistence
@@ -72,14 +113,30 @@ final class FavoritesManager: ObservableObject {
 
     // MARK: CRUD
 
+    /// Why `host` can't be added to `items`, in words for the user, or nil
+    /// when it can. Pure, for tests.
+    nonisolated static func refusal(adding host: String, to items: [Favorite]) -> String? {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if items.contains(where: { $0.host.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            return "\(trimmed) is already a favorite."
+        }
+        if items.count >= maxFavorites {
+            return "You can have up to \(maxFavorites) favorites. Remove one to add another."
+        }
+        return nil
+    }
+
+    /// Why `host` can't be added right now, or nil when it can.
+    func refusal(adding host: String) -> String? {
+        Self.refusal(adding: host, to: items)
+    }
+
+    var isFull: Bool { items.count >= Self.maxFavorites }
+
     @discardableResult
     func add(label: String? = nil, host: String) -> Favorite? {
         let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        if items.contains(where: { $0.host.caseInsensitiveCompare(trimmed) == .orderedSame }) {
-            return nil
-        }
-        guard items.count < Self.maxFavorites else { return nil }
+        guard !trimmed.isEmpty, refusal(adding: trimmed) == nil else { return nil }
         let fav = Favorite(label: label?.isEmpty == false ? label! : trimmed, host: trimmed)
         items.append(fav); save()
         pingOne(fav)
@@ -99,26 +156,47 @@ final class FavoritesManager: ObservableObject {
 
     // MARK: ping cycle
 
-    private func startTimer() {
-        // Stagger first round slightly so it doesn't fire during view init.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
-            self?.pingAll()
+    /// The main window can or can't be seen (`MainWindowVisibility`).
+    func setMainWindowVisible(_ visible: Bool) {
+        var w = watchers; w.mainWindow = visible; apply(w)
+    }
+
+    /// The menu bar popover opened or closed.
+    func setPopoverShown(_ shown: Bool) {
+        var w = watchers; w.popover = shown; apply(w)
+    }
+
+    /// The Status Board opened or closed, in a main window or detached.
+    func setStatusBoard(inWindow: Bool, detached: Bool) {
+        var w = watchers; w.inWindowBoard = inWindow; w.detachedBoard = detached; apply(w)
+    }
+
+    private func apply(_ new: FavoritesWatchers) {
+        let old = watchers
+        guard new != old else { return }
+        watchers = new
+        guard FavoritesSchedule.pings(new) else {
+            timer?.invalidate(); timer = nil
+            return
         }
+        let interval = FavoritesSchedule.interval(new)
+        let now = FavoritesSchedule.refreshNow(from: old, to: new)
+        if now { pingAll() }
+        if now || timer == nil || interval != currentInterval {
+            currentInterval = interval
+            startTimer()
+        }
+    }
+
+    private func startTimer() {
+        timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: currentInterval, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.pingAll() }
         }
     }
 
-    /// Tightens the ping cadence to 10 s while the Status Board is visible
-    /// (sparklines / latency look "live"), relaxes back to 30 s when it
-    /// closes (so we don't burn pings when nobody's looking).
-    func setRefreshMode(active: Bool) {
-        let new: TimeInterval = active ? 10 : 30
-        guard new != currentInterval else { return }
-        currentInterval = new
-        timer?.invalidate()
-        startTimer()
-    }
+    /// Pings every favorite once now, for the widgets' Refresh button.
+    func pingAllNow() { pingAll() }
 
     private func pingAll() {
         for fav in items { pingOne(fav) }

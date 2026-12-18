@@ -28,11 +28,19 @@ struct SpeedResult: Identifiable, Hashable, Codable {
 
 final class SpeedTestHistoryStore: ObservableObject {
     static let shared = SpeedTestHistoryStore()
-    private let key = "snap_speed_history"
+    /// Before 1.6.0 this was "snap_speed_history"; PreferenceMigration moves it.
+    static let defaultKey = "com.sevagbardakjian.snap.speedTest.history.v1"
+    private let key: String
+    private let defaults: UserDefaults
 
     @Published private(set) var results: [SpeedResult] = []
 
-    private init() { load() }
+    /// Tests pass their own defaults.
+    init(defaults: UserDefaults = .standard, key: String = SpeedTestHistoryStore.defaultKey) {
+        self.defaults = defaults
+        self.key = key
+        load()
+    }
 
     func add(_ result: SpeedResult) {
         results.insert(result, at: 0)   // newest first
@@ -42,10 +50,16 @@ final class SpeedTestHistoryStore: ObservableObject {
 
     func clear() {
         results = []
-        UserDefaults.standard.removeObject(forKey: key)
+        defaults.removeObject(forKey: key)
     }
 
-    func exportCSV() -> String {
+    /// The whole history. The Speed Test toolbar exports just the latest
+    /// test with `csv(for:)` / `json(for:)`.
+    func exportCSV() -> String { Self.csv(for: results) }
+
+    func exportJSON() -> String { Self.json(for: results) }
+
+    static func csv(for results: [SpeedResult]) -> String {
         var csv = "Date,Provider,Size,Download (Mbps),Upload (Mbps),Ping (ms),Jitter (ms)\n"
         for r in results {
             let d = ISO8601DateFormatter().string(from: r.date)
@@ -54,7 +68,7 @@ final class SpeedTestHistoryStore: ObservableObject {
         return csv
     }
 
-    func exportJSON() -> String {
+    static func json(for results: [SpeedResult]) -> String {
         let dicts = results.map { r -> [String: Any] in
             ["id": r.id.uuidString,
              "date": ISO8601DateFormatter().string(from: r.date),
@@ -77,12 +91,12 @@ final class SpeedTestHistoryStore: ObservableObject {
 
     private func save() {
         if let data = try? JSONEncoder().encode(results) {
-            UserDefaults.standard.set(data, forKey: key)
+            defaults.set(data, forKey: key)
         }
     }
 
     private func load() {
-        guard let data = UserDefaults.standard.data(forKey: key),
+        guard let data = defaults.data(forKey: key),
               let decoded = try? JSONDecoder().decode([SpeedResult].self, from: data) else { return }
         results = decoded
     }
@@ -107,12 +121,17 @@ struct IperfHistoryEntry: Identifiable, Codable, Equatable {
 /// and the internet history graph only show internet tests.
 final class IperfHistoryStore: ObservableObject {
     static let shared = IperfHistoryStore()
+    /// Before 1.6.0 this was "snap_iperf_history"; PreferenceMigration moves it.
+    static let defaultKey = "com.sevagbardakjian.snap.iperf.history.v1"
     private let key: String
+    private let defaults: UserDefaults
     @Published private(set) var entries: [IperfHistoryEntry] = []
 
-    init(key: String = "snap_iperf_history") {
+    /// Tests pass their own defaults.
+    init(defaults: UserDefaults = .standard, key: String = IperfHistoryStore.defaultKey) {
+        self.defaults = defaults
         self.key = key
-        if let data = UserDefaults.standard.data(forKey: key),
+        if let data = defaults.data(forKey: key),
            let decoded = try? JSONDecoder().decode([IperfHistoryEntry].self, from: data) {
             entries = decoded
         }
@@ -121,11 +140,11 @@ final class IperfHistoryStore: ObservableObject {
     func add(_ entry: IperfHistoryEntry) {
         entries.insert(entry, at: 0)   // newest first
         if entries.count > 100 { entries = Array(entries.prefix(100)) }
-        if let data = try? JSONEncoder().encode(entries) { UserDefaults.standard.set(data, forKey: key) }
+        if let data = try? JSONEncoder().encode(entries) { defaults.set(data, forKey: key) }
     }
 
     func clear() {
         entries = []
-        UserDefaults.standard.removeObject(forKey: key)
+        defaults.removeObject(forKey: key)
     }
 }

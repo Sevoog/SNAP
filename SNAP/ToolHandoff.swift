@@ -70,9 +70,14 @@ enum ToolHistoryKey: String, CaseIterable {
 final class ToolHistory {
     static let shared = ToolHistory()
     private let max = 10
-    private let prefix = "com.sevagbardakjian.snap.history.v1."
+    static let prefix = "com.sevagbardakjian.snap.history.v1."
+    private var prefix: String { Self.prefix }
+    private let defaults: UserDefaults
 
-    private init() {}
+    /// Tests pass their own defaults.
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
 
     func add(_ key: ToolHistoryKey, _ value: String) {
         let v = value.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -80,15 +85,22 @@ final class ToolHistory {
         var list = recent(key).filter { $0.caseInsensitiveCompare(v) != .orderedSame }
         list.insert(v, at: 0)
         if list.count > max { list = Array(list.prefix(max)) }
-        UserDefaults.standard.set(list, forKey: prefix + key.rawValue)
+        defaults.set(list, forKey: prefix + key.rawValue)
     }
 
     func recent(_ key: ToolHistoryKey) -> [String] {
-        UserDefaults.standard.stringArray(forKey: prefix + key.rawValue) ?? []
+        defaults.stringArray(forKey: prefix + key.rawValue) ?? []
     }
 
     func clear(_ key: ToolHistoryKey) {
-        UserDefaults.standard.removeObject(forKey: prefix + key.rawValue)
+        defaults.removeObject(forKey: prefix + key.rawValue)
+    }
+
+    /// Every tool's recent inputs, for Settings > History & Data.
+    var totalCount: Int { ToolHistoryKey.allCases.reduce(0) { $0 + recent($1).count } }
+
+    func clearAll() {
+        for key in ToolHistoryKey.allCases { clear(key) }
     }
 }
 

@@ -11,5 +11,17 @@
 	<true/>
 	<key>com.apple.security.files.user-selected.read-write</key>
 	<true/>
+	<!-- Hardened runtime: Location Services. macOS shows Wi-Fi network names
+	     (SSIDs) only to apps with Location access, and under the hardened
+	     runtime an app needs this entitlement to use Location Services. -->
+	<key>com.apple.security.personal-information.location</key>
+	<true/>
+	<!-- App group shared with the desktop widgets (SNAPWidgets). The Team ID
+	     comes from the signing team at build or release time; it isn't
+	     written here. See AppGroup in WidgetShared.swift. -->
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>$(TeamIdentifierPrefix)com.sevagbardakjian.snap</string>
+	</array>
 </dict>
 </plist>

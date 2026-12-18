@@ -24,6 +24,88 @@ import SwiftUI
 import Darwin
 import IOKit.ps
 
+// MARK: - Board sampler (runs only while a board shows the tile)
+
+/// Repeating work for one Status Board monitor. It runs only while a
+/// Status Board is showing (attached or detached) and at least one view
+/// that uses the monitor is on screen. Closing the board, or removing the
+/// tile, stops it.
+@MainActor
+final class BoardSampler {
+    /// True while a Status Board is showing. Set by `StatusBoardManager`.
+    private(set) static var boardVisible = false
+    private static var all: [BoardSampler] = []
+
+    static func setBoardVisible(_ visible: Bool) {
+        boardVisible = visible
+        for s in all { s.update() }
+    }
+
+    private let firstDelay: TimeInterval
+    private let interval: TimeInterval
+    /// Called with `true` for the first run after a start, `false` after.
+    private let action: @MainActor (_ first: Bool) -> Void
+    private var users = 0
+    private var timer: Timer?
+    private var kick: DispatchWorkItem?
+    /// Bumped on every start, so a first-run kick or timer tick queued
+    /// before a stop can't fire into the next run (which would run its
+    /// first check twice).
+    private var generation = 0
+
+    var isRunning: Bool { timer != nil }
+
+    init(firstAfter firstDelay: TimeInterval, every interval: TimeInterval,
+         action: @escaping @MainActor (_ first: Bool) -> Void) {
+        self.firstDelay = firstDelay
+        self.interval = interval
+        self.action = action
+        Self.all.append(self)
+    }
+
+    /// A view that shows this monitor's data appeared.
+    func viewAppeared() { users += 1; update() }
+
+    /// That view went away.
+    func viewDisappeared() { users = max(0, users - 1); update() }
+
+    private func update() {
+        if users > 0 && Self.boardVisible { start() } else { stop() }
+    }
+
+    private func start() {
+        guard timer == nil else { return }
+        generation += 1
+        let gen = generation
+        let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.fire(first: false, generation: gen) }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+        if firstDelay <= 0 {
+            fire(first: true, generation: gen)
+        } else {
+            let w = DispatchWorkItem { [weak self] in
+                Task { @MainActor in self?.fire(first: true, generation: gen) }
+            }
+            kick = w
+            DispatchQueue.main.asyncAfter(deadline: .now() + firstDelay, execute: w)
+        }
+    }
+
+    private func stop() {
+        timer?.invalidate(); timer = nil
+        kick?.cancel(); kick = nil
+    }
+
+    private func fire(first: Bool, generation gen: Int) {
+        // Stopped while queued, or queued by an earlier run
+        guard timer != nil, gen == generation else { return }
+        if first { kick = nil }
+        action(first)
+    }
+}
+
 // MARK: - DNS latency
 
 @MainActor
@@ -47,18 +129,13 @@ final class DNSLatencyMonitor: ObservableObject {
     @Published private(set) var failed: Set<String> = []
     @Published private(set) var lastRefresh: Date?
 
-    private var timer: Timer?
+    /// Probes 2 s after the DNS Latency tile shows, then every 10 s, only
+    /// while a Status Board shows the tile.
+    private(set) var sampler: BoardSampler!
     private let queue = DispatchQueue(label: "snap.dns-latency", qos: .utility)
 
     private init() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
-            Task { @MainActor in self?.probe() }
-        }
-        let t = Timer(timeInterval: 10, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.probe() }
-        }
-        RunLoop.main.add(t, forMode: .common)
-        timer = t
+        sampler = BoardSampler(firstAfter: 2, every: 10) { [weak self] _ in self?.probe() }
     }
 
     /// The effective resolvers to probe — same defaults, but the system entry
@@ -121,16 +198,13 @@ final class SystemStatsMonitor: ObservableObject {
     @Published private(set) var batteryPct: Int?                    // nil if no battery
     @Published private(set) var batteryCharging: Bool = false
 
-    private var timer: Timer?
+    /// Reads as soon as the System tile shows, then every 3 s, only while a
+    /// Status Board shows the tile.
+    private(set) var sampler: BoardSampler!
     private var lastCPUTicks: (user: UInt64, system: UInt64, idle: UInt64, nice: UInt64) = (0,0,0,0)
 
     private init() {
-        readAll()
-        let t = Timer(timeInterval: 3, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.readAll() }
-        }
-        RunLoop.main.add(t, forMode: .common)
-        timer = t
+        sampler = BoardSampler(firstAfter: 0, every: 3) { [weak self] _ in self?.readAll() }
     }
 
     private func readAll() {
@@ -244,104 +318,96 @@ final class TopTalkersMonitor: ObservableObject {
     @Published private(set) var lastRefresh: Date?
     @Published private(set) var errorNote: String?
 
-    private var timer: Timer?
+    /// Samples 3 s after the Top Talkers tile shows, then every 4 s, only
+    /// while a Status Board shows the tile.
+    private(set) var sampler: BoardSampler!
     private let queue = DispatchQueue(label: "snap.top-talkers", qos: .utility)
     private var running = false
 
     private init() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-            Task { @MainActor in self?.sample() }
-        }
-        let t = Timer(timeInterval: 4, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.sample() }
-        }
-        RunLoop.main.add(t, forMode: .common)
-        timer = t
+        sampler = BoardSampler(firstAfter: 3, every: 4) { [weak self] _ in self?.sample() }
     }
 
-    /// nettop -P -x -k pid,command,bytes_in,bytes_out -L 2 -s 1
-    /// -P: per-process. -x: raw values. -k: columns. -L 2: two samples so we
-    /// can delta. -s 1: 1s interval between samples.
+    /// -P: one row per process. -L 2 -s 1: two CSV samples 1 s apart.
+    /// -d: the second sample is the bytes moved in that second.
+    /// -x: plain numbers. -J: only these columns (the process.PID column
+    /// always comes first).
+    nonisolated static let nettopArguments = ["-P", "-L", "2", "-s", "1", "-d", "-x",
+                                              "-J", "bytes_in,bytes_out"]
+
     private func sample() {
         guard !running else { return }
         running = true
         queue.async { [weak self] in
             defer { DispatchQueue.main.async { self?.running = false } }
-            let output = Self.runNettop()
-            let parsed = Self.parse(output: output)
+            let run = Self.runNettop()
+            let parsed = run.status == 0 ? Self.parse(output: run.output) : nil
+            let note = Self.errorNote(launched: run.launched, status: run.status, parsed: parsed != nil)
             DispatchQueue.main.async {
-                self?.talkers = parsed
+                self?.talkers = parsed ?? []
                 self?.lastRefresh = Date()
-                if parsed.isEmpty && !output.isEmpty {
-                    self?.errorNote = "No per-process data — nettop may need Full Disk Access."
-                } else {
-                    self?.errorNote = nil
-                }
+                self?.errorNote = note
             }
         }
     }
 
+    /// What the tile says when a sample fails, or nil when it worked.
+    nonisolated static func errorNote(launched: Bool, status: Int32, parsed: Bool) -> String? {
+        if !launched { return "Couldn't start nettop." }
+        if status != 0 { return "nettop failed (exit \(status))." }
+        if !parsed { return "Couldn't read nettop's output." }
+        return nil
+    }
+
     /// `nonisolated` — spawns a subprocess and returns its output; no actor
     /// state involved, and it must run off the main thread.
-    nonisolated private static func runNettop() -> String {
+    nonisolated private static func runNettop() -> (launched: Bool, status: Int32, output: String) {
         let p = Process()
-        p.launchPath = "/usr/bin/nettop"
-        p.arguments = ["-P", "-x", "-k",
-                       "pid,command,bytes_in,bytes_out",
-                       "-L", "2", "-s", "1"]
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/nettop")
+        p.arguments = nettopArguments
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = Pipe()
-        do { try p.run() } catch { return "" }
+        do { try p.run() } catch { return (false, -1, "") }
         // Drain to EOF before waiting — otherwise pipe fills at ~64 KB and
         // nettop stalls indefinitely. Same pattern as Shell.run.
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
-        return String(data: data, encoding: .utf8) ?? ""
+        return (true, p.terminationStatus, String(data: data, encoding: .utf8) ?? "")
     }
 
-    /// nettop -L 2 emits two samples separated by a marker line. The SECOND
-    /// sample's byte counts are what we want (per-process delta over 1s).
+    /// Parses `nettop -P -L 2 -d -x -J bytes_in,bytes_out`. Each sample
+    /// starts with the header line ",bytes_in,bytes_out," and each row is
+    /// "<process>.<pid>,<bytes_in>,<bytes_out>,". The second sample holds
+    /// the bytes moved in one second. Returns nil when the output doesn't
+    /// have two samples, and the top 5 processes that moved any bytes
+    /// otherwise.
     /// `nonisolated` — pure string parsing, called from the sampling queue.
-    nonisolated private static func parse(output: String) -> [Talker] {
-        // Split into per-sample sections by the "==" marker line nettop uses.
-        let sections = output.components(separatedBy: "==")
-        guard sections.count >= 2 else { return [] }
-        let last = sections.last!  // second sample block
-        var out: [Talker] = []
-        let lines = last.split(separator: "\n")
+    nonisolated static func parse(output: String) -> [Talker]? {
+        let lines = output.split(whereSeparator: \.isNewline).map(String.init)
+        let headers = lines.indices.filter { lines[$0].hasPrefix(",") && lines[$0].contains("bytes_in") }
+        guard headers.count >= 2, let start = headers.last else { return nil }
 
-        for line in lines {
-            let s = String(line).trimmingCharacters(in: .whitespaces)
-            guard !s.isEmpty else { continue }
-            // Skip header rows.
-            if s.hasPrefix("time,") || s.hasPrefix("bytes_in,") || s.hasPrefix(",") { continue }
-            let cols = s.split(separator: ",", omittingEmptySubsequences: false).map { String($0) }
-            // Expect: <rowIdx>,<time>,<process[.PID]>,<bytes_in>,<bytes_out>
-            //   e.g. "1,15:04:22.123456,Safari.421,12345,6789"
-            // Field count varies by nettop build; look for the process-and-pid
-            // pattern and pull integer bytes fields off the tail.
-            guard cols.count >= 4 else { continue }
-            // Find the process.PID column — it contains a dot with digits after.
-            guard let procIdx = cols.firstIndex(where: { c in
-                guard let dot = c.lastIndex(of: ".") else { return false }
-                return c[c.index(after: dot)...].allSatisfy(\.isNumber)
-            }) else { continue }
-            let procField = cols[procIdx]
-            let dot = procField.lastIndex(of: ".")!
-            let name = String(procField[..<dot])
-            let pid = Int(procField[procField.index(after: dot)...]) ?? 0
-            // Bytes fields — try the two immediately after process.
-            let restNums = cols.dropFirst(procIdx + 1).compactMap { UInt64($0) }
-            guard restNums.count >= 2 else { continue }
-            let rx = Double(restNums[0])
-            let tx = Double(restNums[1])
-            // nettop's `-L 2 -s 1` gives per-second bytes for the second sample.
+        var out: [Talker] = []
+        for line in lines[(start + 1)...] {
+            var cols = line.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+            if cols.last == "" { cols.removeLast() }
+            // Bytes are the last two columns. Rejoin the rest, in case a
+            // process name has a comma in it.
+            guard cols.count >= 3,
+                  let tx = UInt64(cols[cols.count - 1].trimmingCharacters(in: .whitespaces)),
+                  let rx = UInt64(cols[cols.count - 2].trimmingCharacters(in: .whitespaces))
+            else { continue }
+            let proc = cols[0..<(cols.count - 2)].joined(separator: ",")
+            guard let dot = proc.lastIndex(of: "."),
+                  let pid = Int(proc[proc.index(after: dot)...]) else { continue }
+            let name = String(proc[..<dot])
+            guard !name.isEmpty, rx > 0 || tx > 0 else { continue }
             out.append(Talker(id: "\(pid)·\(name)", pid: pid, name: name,
-                              rxRate: rx, txRate: tx))
+                              rxRate: Double(rx), txRate: Double(tx)))
         }
         // Top 5 by total throughput.
-        return out.sorted { ($0.rxRate + $0.txRate) > ($1.rxRate + $1.txRate) }.prefix(5).map { $0 }
+        return Array(out.sorted { ($0.rxRate + $0.txRate) > ($1.rxRate + $1.txRate) }.prefix(5))
     }
 }
 
@@ -360,17 +426,23 @@ final class PublicIPMonitor: ObservableObject {
     @Published private(set) var flagEmoji: String?
     @Published private(set) var lastRefresh: Date?
 
-    private var timer: Timer?
+    /// Looks up 4 s after the header chip shows, unless the last lookup is
+    /// under 10 min old, then every 10 min, only while a Status Board shows.
+    private(set) var sampler: BoardSampler!
+    nonisolated static let refreshInterval: TimeInterval = 600
 
     private init() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
-            Task { @MainActor in self?.refresh() }
+        sampler = BoardSampler(firstAfter: 4, every: Self.refreshInterval) { [weak self] first in
+            guard let self else { return }
+            if first && !Self.isStale(lastRefresh: self.lastRefresh, now: Date()) { return }
+            self.refresh()
         }
-        let t = Timer(timeInterval: 600, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refresh() }
-        }
-        RunLoop.main.add(t, forMode: .common)
-        timer = t
+    }
+
+    /// True when there's no lookup yet, or the last one is 10 min old.
+    nonisolated static func isStale(lastRefresh: Date?, now: Date) -> Bool {
+        guard let lastRefresh else { return true }
+        return now.timeIntervalSince(lastRefresh) >= refreshInterval
     }
 
     func refresh() {

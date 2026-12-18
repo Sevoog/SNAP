@@ -191,8 +191,9 @@ struct LookupView: View {
     private func performDoHLookup() async {
         let qtype = typeNumbers[recordType] ?? 1
         let typed = host.trimmingCharacters(in: .whitespaces)
-        // PTR needs the reverse name; an IP typed as-is was sent unchanged
-        let name = recordType == "PTR" ? (DoH.reverseName(for: typed) ?? typed) : typed
+        // PTR needs the reverse name; an IP typed as-is was sent unchanged.
+        // A name with non-English letters goes out in its "xn--" form.
+        let name = recordType == "PTR" ? (DoH.reverseName(for: typed) ?? typed) : (IDNA.toASCII(typed) ?? typed)
 
         // Chosen once: the server picker can change while the request is out,
         // and the reply has to be read in the format it was asked in.
@@ -238,26 +239,20 @@ struct LookupView: View {
             case 0: break  // NOERROR
             case 2: error = "SERVFAIL — DNS server failure"; isRunning = false; return
             case 3: error = "NXDOMAIN — Domain not found"; isRunning = false; return
+            case 4 where qtype == 255:
+                error = DoH.noANYText
+                isRunning = false; return
             default: error = "DNS error (status \(status))"; isRunning = false; return
             }
 
-            var parsed: [DNSRecord] = []
-
-            // Parse Answer section
-            for section in ["Answer", "Authority", "Additional"] {
-                if let answers = json[section] as? [[String: Any]] {
-                    for ans in answers {
-                        let typeNum = ans["type"] as? Int ?? 0
-                        let typeName = dnsTypeName(typeNum)
-                        let data = ans["data"] as? String ?? ""
-                        let ttl  = ans["TTL"]  as? Int ?? 0
-                        parsed.append(DNSRecord(type: typeName, value: data, ttl: "\(ttl)s"))
-                    }
-                }
+            // The table shows the Answer section only; the raw output keeps
+            // every section
+            let parsed = DoH.answerRows(json).map {
+                DNSRecord(type: dnsTypeName($0.type), value: $0.data, ttl: "\($0.ttl)s")
             }
 
             records = parsed
-            if parsed.isEmpty { error = "No records found for \(name) \(recordType)" }
+            if parsed.isEmpty { error = DoH.noRecordText(name: typed, type: recordType) }
         } catch {
             self.error = error.localizedDescription
         }
@@ -265,12 +260,7 @@ struct LookupView: View {
     }
 
     private func dnsTypeName(_ n: Int) -> String {
-        let map: [Int: String] = [
-            1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 12: "PTR",
-            15: "MX", 16: "TXT", 28: "AAAA", 33: "SRV", 257: "CAA",
-            46: "RRSIG", 47: "NSEC", 48: "DNSKEY", 43: "DS"
-        ]
-        return map[n] ?? "TYPE\(n)"
+        DNSRecordText.typeName(n)
     }
 
     private func prettyPrint(_ json: [String: Any]) -> String {
@@ -331,6 +321,22 @@ enum DoH {
         }
     }
 
+    /// The records that answer the question: the Answer section only. When a
+    /// name exists but has no record of the type asked for, the reply's
+    /// Authority section carries the zone's SOA record, which isn't an answer.
+    static func answerRows(_ json: [String: Any]) -> [(type: Int, data: String, ttl: Int)] {
+        (json["Answer"] as? [[String: Any]] ?? []).map {
+            (type: $0["type"] as? Int ?? 0, data: $0["data"] as? String ?? "", ttl: $0["TTL"] as? Int ?? 0)
+        }
+    }
+
+    /// Many servers answer ANY with "Not implemented" (RFC 8482).
+    static let noANYText = "This DNS server doesn't answer ANY queries. Choose a single record type instead."
+
+    static func noRecordText(name: String, type: String) -> String {
+        "\(name) has no \(type) record."
+    }
+
     /// in-addr.arpa / ip6.arpa name for an IP literal, nil for anything else.
     static func reverseName(for ip: String) -> String? {
         var v4 = in_addr()
@@ -350,6 +356,7 @@ enum DoH {
     /// A recursive query (ID 0, as RFC 8484 suggests for caching), or nil
     /// when a label is empty or longer than 63 bytes.
     static func wireQuery(name: String, type: UInt16) -> Data? {
+        guard let name = IDNA.toASCII(name) else { return nil }
         var labels = name.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
         if labels.last == "" { labels.removeLast() }   // trailing root dot
         var q = Data([0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
@@ -376,14 +383,14 @@ enum DoH {
         let counts = [u16(4), u16(6), u16(8), u16(10)]
         var idx = 12
         for _ in 0..<counts[0] {
-            guard readName(p, &idx) != nil, idx + 4 <= p.count else { return nil }
+            guard DNSRecordText.readName(p, &idx) != nil, idx + 4 <= p.count else { return nil }
             idx += 4
         }
         var out: [String: Any] = ["Status": u16(2) & 0x000F]
         for (section, count) in zip(["Answer", "Authority", "Additional"], counts.dropFirst()) {
             var records: [[String: Any]] = []
             for _ in 0..<count {
-                guard let name = readName(p, &idx), idx + 10 <= p.count else { return nil }
+                guard let name = DNSRecordText.readName(p, &idx), idx + 10 <= p.count else { return nil }
                 let type = u16(idx)
                 let ttl = Int(p[idx + 4]) << 24 | Int(p[idx + 5]) << 16 | Int(p[idx + 6]) << 8 | Int(p[idx + 7])
                 let rdlen = u16(idx + 8)
@@ -391,93 +398,12 @@ enum DoH {
                 guard idx + rdlen <= p.count else { return nil }
                 if type != 41 {   // OPT pseudo-record, not data
                     records.append(["name": name, "type": type, "TTL": ttl,
-                                    "data": rdataText(type: type, p, start: idx, length: rdlen)])
+                                    "data": DNSRecordText.rdata(type: type, p, start: idx, length: rdlen)])
                 }
                 idx += rdlen
             }
             if !records.isEmpty { out[section] = records }
         }
         return out
-    }
-
-    /// Presentation form, matching what the JSON providers return.
-    private static func rdataText(type: Int, _ p: [UInt8], start: Int, length: Int) -> String {
-        let r = Array(p[start..<(start + length)])
-        func u16(_ i: Int) -> Int { Int(r[i]) << 8 | Int(r[i + 1]) }
-        func u32(_ i: Int) -> UInt32 { UInt32(r[i]) << 24 | UInt32(r[i + 1]) << 16 | UInt32(r[i + 2]) << 8 | UInt32(r[i + 3]) }
-        func name(at offset: Int) -> String? {
-            var i = start + offset
-            return readName(p, &i)
-        }
-        func quoted(_ bytes: ArraySlice<UInt8>) -> String {
-            let s = String(decoding: bytes, as: UTF8.self)
-            return "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
-        }
-        switch type {
-        case 1 where length == 4:
-            return r.map(String.init).joined(separator: ".")
-        case 28 where length == 16:
-            var addr = in6_addr()
-            withUnsafeMutableBytes(of: &addr) { $0.copyBytes(from: r) }
-            var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
-            return inet_ntop(AF_INET6, &addr, &buf, socklen_t(buf.count)).map { String(cString: $0) } ?? ""
-        case 2, 5, 12:
-            return name(at: 0) ?? ""
-        case 15 where length >= 3:
-            return "\(u16(0)) \(name(at: 2) ?? "")"
-        case 16:
-            var parts: [String] = []
-            var i = 0
-            while i < r.count {
-                let len = Int(r[i])
-                guard i + 1 + len <= r.count else { break }
-                parts.append(quoted(r[(i + 1)..<(i + 1 + len)]))
-                i += 1 + len
-            }
-            return parts.joined(separator: " ")
-        case 6:
-            var i = start
-            guard let mname = readName(p, &i), let rname = readName(p, &i), i + 20 <= start + length else { break }
-            let n = i - start
-            return "\(mname) \(rname) \(u32(n)) \(u32(n + 4)) \(u32(n + 8)) \(u32(n + 12)) \(u32(n + 16))"
-        case 33 where length >= 7:
-            return "\(u16(0)) \(u16(2)) \(u16(4)) \(name(at: 6) ?? "")"
-        case 257 where length >= 2:
-            let tagLen = Int(r[1])
-            guard 2 + tagLen <= r.count else { break }
-            let tag = String(decoding: r[2..<(2 + tagLen)], as: UTF8.self)
-            return "\(r[0]) \(tag) \(quoted(r[(2 + tagLen)...]))"
-        default:
-            break
-        }
-        // RFC 3597 generic form for anything else
-        return "\\# \(length) " + r.map { String(format: "%02x", $0) }.joined()
-    }
-
-    /// Name at `idx` (following compression pointers) with a trailing dot;
-    /// advances `idx` past it. Nil if malformed.
-    private static func readName(_ p: [UInt8], _ idx: inout Int) -> String? {
-        var labels: [String] = []
-        var ptr = idx
-        var jumped = false
-        for _ in 0..<128 {
-            guard ptr < p.count else { return nil }
-            let len = Int(p[ptr])
-            if len == 0 {
-                if !jumped { idx = ptr + 1 }
-                return labels.isEmpty ? "." : labels.joined(separator: ".") + "."
-            }
-            if len & 0xC0 == 0xC0 {
-                guard ptr + 1 < p.count else { return nil }
-                if !jumped { idx = ptr + 2 }
-                jumped = true
-                ptr = (len & 0x3F) << 8 | Int(p[ptr + 1])
-                continue
-            }
-            guard ptr + 1 + len <= p.count else { return nil }
-            labels.append(String(decoding: p[(ptr + 1)..<(ptr + 1 + len)], as: UTF8.self))
-            ptr += 1 + len
-        }
-        return nil
     }
 }

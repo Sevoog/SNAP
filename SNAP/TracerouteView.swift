@@ -33,6 +33,10 @@ struct TracerouteView: View {
     // asynchronous, so a restart could otherwise interleave stale hops
     @State private var runID = UUID()
     @State private var rawOutput = ""
+    // The host this run traced, for Copy/Export (the field may change later)
+    @State private var tracedHost = ""
+    // A bad setting caught before the run, or traceroute's own error
+    @State private var errorMessage: String?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -41,7 +45,7 @@ struct TracerouteView: View {
                 TextField("Hostname or IP", text: $host)
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 250)
-                    .onSubmit { if !host.isEmpty && !isRunning { startTrace() } }
+                    .onSubmit { if !SystemToolInput.cleanHost(host).isEmpty && !isRunning { startTrace() } }
                 HistoryMenuButton(key: .traceroute) { host = $0 }
                 Text("Max Hops:").font(.caption).foregroundStyle(.secondary)
                 TextField("", text: $maxHops)
@@ -50,7 +54,7 @@ struct TracerouteView: View {
                 Spacer()
                 if !hops.isEmpty {
                     ToolActionBar("Traceroute",
-                                  text: { "Traceroute to \(host)\n\nhop\thost\tip\trtt1\trtt2\trtt3\n" + hops.map { "\($0.hop)\t\($0.host)\t\($0.ip)\t\($0.rtt1)\t\($0.rtt2)\t\($0.rtt3)" }.joined(separator: "\n") },
+                                  text: { "Traceroute to \(tracedHost)\n\nhop\thost\tip\trtt1\trtt2\trtt3\n" + hops.map { "\($0.hop)\t\($0.host)\t\($0.ip)\t\($0.rtt1)\t\($0.rtt2)\t\($0.rtt3)" }.joined(separator: "\n") },
                                   csv: { "hop,host,ip,rtt1,rtt2,rtt3\n" + hops.map { "\($0.hop),\(csvEscape($0.host)),\($0.ip),\($0.rtt1),\($0.rtt2),\($0.rtt3)" }.joined(separator: "\n") })
                 }
                 if isRunning {
@@ -64,13 +68,15 @@ struct TracerouteView: View {
                 } else {
                     Button("Trace") { startTrace() }
                         .buttonStyle(.borderedProminent)
-                        .disabled(host.isEmpty)
+                        .disabled(SystemToolInput.cleanHost(host).isEmpty)
                 }
             }
             .padding(.horizontal, 16).padding(.vertical, 10)
             .background(NS.bg0)
 
             Divider()
+
+            if let errorMessage { ToolErrorBanner(message: errorMessage) }
 
             HSplitView {
                 Table(hops) {
@@ -145,21 +151,35 @@ struct TracerouteView: View {
     }
 
     private func startTrace() {
-        let v = host.trimmingCharacters(in: .whitespaces)
-        if !v.isEmpty { ToolHistory.shared.add(.traceroute, v) }
+        let v = SystemToolInput.cleanHost(host)
+        guard !v.isEmpty else { return }
         hops = []
         rawOutput = ""
+        errorMessage = nil
+        if let problem = SystemToolInput.hostProblem(v, tool: "traceroute") ?? SystemToolInput.maxHopsProblem(maxHops) {
+            errorMessage = problem
+            return
+        }
+        // Only hosts that pass the checks go into History
+        ToolHistory.shared.add(.traceroute, v)
+        tracedHost = v
         isRunning = true
-        let m = maxHops.isEmpty ? "20" : maxHops
+        let trimmedHops = maxHops.trimmingCharacters(in: .whitespaces)
+        let m = trimmedHops.isEmpty ? "20" : trimmedHops
         let id = UUID()
         runID = id
 
         // UDP traceroute — works without app sandbox (which we've disabled)
-        process = Shell.stream("/usr/sbin/traceroute", args: ["-m", m, "-q", "3", host],
+        process = Shell.stream("/usr/sbin/traceroute", args: ["-m", m, "-q", "3", v],
             onLine: { [self] line in
                 guard runID == id else { return }  // line from a stopped run
                 rawOutput += line
-                if let hop = parseHop(line) {
+                // traceroute's own errors ("unknown host", "max ttl") go to the banner
+                if let err = SystemToolInput.tracerouteError(line) {
+                    if errorMessage == nil { errorMessage = err }
+                    return
+                }
+                if let hop = Self.parseHop(line, target: v) {
                     if let idx = hops.firstIndex(where: { $0.hop == hop.hop }) {
                         hops[idx] = hop
                     } else {
@@ -173,7 +193,10 @@ struct TracerouteView: View {
         )
     }
 
-    private func parseHop(_ line: String) -> HopResult? {
+    /// One line of `traceroute -q 3` output as a row. When a hop's probes
+    /// are answered by different routers, the row shows the first router's
+    /// name with that same router's IP, so the pair always belongs together.
+    static func parseHop(_ line: String, target: String) -> HopResult? {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         guard let hopNum = trimmed.split(separator: " ").first.flatMap({ Int($0) }) else { return nil }
 
@@ -195,7 +218,8 @@ struct TracerouteView: View {
                 if i + 1 < parts.count && parts[i + 1] == "ms" { i += 1 }
                 i += 1
             } else if tok.hasPrefix("(") {
-                ip = tok.trimmingCharacters(in: CharacterSet(charactersIn: "()"))
+                // Later "(ip)" tokens belong to other routers' names
+                if ip.isEmpty { ip = tok.trimmingCharacters(in: CharacterSet(charactersIn: "()")) }
                 i += 1
             } else if tok.contains(".") || tok.contains(":") {
                 if hostname.isEmpty { hostname = tok }
@@ -218,7 +242,7 @@ struct TracerouteView: View {
 
         return HopResult(
             hop: hopNum,
-            host: hostname.isEmpty ? (rtts.allSatisfy { $0 == "*" } ? "No response" : host) : hostname,
+            host: hostname.isEmpty ? (rtts.allSatisfy { $0 == "*" } ? "No response" : target) : hostname,
             ip: ip,
             rtt1: rtts.count > 0 ? rtts[0] : "*",
             rtt2: rtts.count > 1 ? rtts[1] : "*",

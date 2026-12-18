@@ -34,7 +34,7 @@ final class ConnectionSummary: ObservableObject {
     @Published var wifiNameNeedsLocation: Bool   = false
 
     // Local network info for the primary interface
-    @Published var hostname:    String  = ProcessInfo.processInfo.hostName
+    @Published var hostname:    String  = LocalHostName.current()
     @Published var localIPv4:   String? = nil
     @Published var localCIDR:   Int?    = nil
     @Published var mtu:         Int?    = nil
@@ -79,7 +79,7 @@ final class ConnectionSummary: ObservableObject {
         primaryIface = iface
         primaryIfaceDisplay = display
         primaryMediaIcon = icon
-        hostname = ProcessInfo.processInfo.hostName
+        hostname = LocalHostName.current()   // no DNS lookup on the main thread
 
         // Local interface details (IP, mask, MTU, MAC) for the primary iface
         if let name = iface, let detail = Self.fetchLocalDetail(iface: name) {
@@ -175,6 +175,7 @@ final class ConnectionSummary: ObservableObject {
         country = geo?.country
         gatewayLatencyMs  = gwMs
         internetLatencyMs = inetMs
+        WidgetFeed.shared.noteInternetLatency(inetMs)
 
         lastRefresh = Date()
     }
@@ -232,14 +233,6 @@ final class ConnectionSummary: ObservableObject {
         if ifname.hasPrefix("bridge") { return "rectangle.connected.to.line.below" }
         if ifname.hasPrefix("en")   { return "wifi" }    // refined below if no SSID
         return "network"
-    }
-
-    /// Reads the SSID via CoreWLAN. Requires Location permission (the app
-    /// already requests this at launch for the Wi-Fi Analyzer).
-    private static func fetchSSID() -> String? {
-        guard let iface = CWWiFiClient.shared().interface() else { return nil }
-        let s = iface.ssid()
-        return (s?.isEmpty == false) ? s : nil
     }
 
     private struct WiFiInfo {
@@ -405,9 +398,8 @@ final class ConnectionSummary: ObservableObject {
         req.timeoutInterval = 4
         req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         do {
-            let (data, _) = try await URLSession.shared.data(for: req)
-            let s = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            return (s?.isEmpty == false) ? s : nil
+            let (data, response) = try await URLSession.shared.data(for: req)
+            return PublicIPReply.address(from: data, response: response)
         } catch {
             return nil
         }
@@ -454,7 +446,8 @@ final class ConnectionSummary: ObservableObject {
     }
 
     /// One-shot ping returning latency in ms, or nil on timeout/failure.
-    private static func pingOnce(_ host: String) async -> Double? {
+    /// Also the widgets' Refresh button's internet ping.
+    static func pingOnce(_ host: String) async -> Double? {
         let out = await Shell.run("/sbin/ping",
                                   args: ["-c", "1", "-W", "1000", "-t", "2", "-q", host])
         guard out.contains("bytes from") || out.contains("1 packets received") else { return nil }
@@ -534,6 +527,8 @@ struct ConnectionSummaryCard: View {
     @StateObject private var summary = ConnectionSummary()
     @State private var tick: Timer?
     private var themeMgr = ThemeManager.shared
+    @ObservedObject private var windowVis = MainWindowVisibility.shared
+    @Environment(\.isActiveTab) private var isActiveTab
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -549,11 +544,24 @@ struct ConnectionSummaryCard: View {
                 .strokeBorder(NS.border, lineWidth: 0.5)
         )
         .clipShape(RoundedRectangle(cornerRadius: 12))
-        .onAppear { startTicking() }
+        .onAppear {
+            if BackgroundActivity.windowCheckRuns(windowVisible: windowVis.isVisible,
+                                                  tabActive: isActiveTab) { startTicking() }
+        }
         .onDisappear { stopTicking() }
         // The Dashboard stays alive in the background: no pings or lookups
         // while it's hidden, and a fresh refresh on return.
-        .onTabVisibilityChange(shown: { startTicking() }, hidden: { stopTicking() })
+        .onTabVisibilityChange(shown: { if windowVis.isVisible { startTicking() } },
+                               hidden: { stopTicking() })
+        // The same while the window is closed, minimized, hidden, or fully
+        // covered.
+        .onChange(of: windowVis.isVisible) { _, visible in
+            if BackgroundActivity.windowCheckRuns(windowVisible: visible, tabActive: isActiveTab) {
+                startTicking()
+            } else {
+                stopTicking()
+            }
+        }
     }
 
     /// Light auto-refresh every 30 s — re-pings; public-IP/ISP lookups are cached.
@@ -789,7 +797,7 @@ struct ConnectionSummaryCard: View {
                 } else {
                     Text(monoText ?? "—")
                         .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(monoText == nil ? NS.text4 : NS.text1)
+                        .foregroundStyle(monoText == nil ? NS.text3 : NS.text1)
                         .textSelection(.enabled)
                         .lineLimit(1)
                 }
@@ -812,7 +820,7 @@ struct ConnectionSummaryCard: View {
                 .padding(.horizontal, 6).padding(.vertical, 2)
                 .statusPill(level, color: color)
             } else {
-                Text("—").font(.system(size: 10)).foregroundStyle(NS.text4)
+                Text("—").font(.system(size: 10)).foregroundStyle(NS.text3)
             }
         }
     }
@@ -824,7 +832,7 @@ struct ConnectionSummaryCard: View {
             if let t = summary.lastRefresh {
                 Text("Refreshed \(t.formatted(date: .omitted, time: .standard))")
                     .font(.system(size: 10))
-                    .foregroundStyle(NS.text4)
+                    .foregroundStyle(NS.text3)
             }
             Spacer()
             Button {

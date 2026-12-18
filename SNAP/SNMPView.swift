@@ -214,9 +214,19 @@ final class SNMPQueryModel: ObservableObject {
     /// community and options.
     func hop(to host: String) {
         guard !isRunning else { return }
+        prepareHop(to: host, usedCommunity: configs[.neighbors]?.community ?? community)
+        run()
+    }
+
+    /// Switches the fields to the neighbor. A community saved for the
+    /// neighbor wins; otherwise it keeps the community that just answered.
+    /// Leaving a host whose saved community was filled in puts back what
+    /// the user had typed before, which is right when they type a new host
+    /// but not for a hop.
+    func prepareHop(to host: String, usedCommunity: String) {
         self.host = host
         hostChanged()
-        run()
+        if autofill == nil { community = usedCommunity }
     }
 
     /// Fill in a remembered community when the host (or port) matches one.
@@ -702,7 +712,7 @@ struct SNMPView: View {
 
     @ViewBuilder
     private var connectionFields: some View {
-        TextField("Community", text: $model.community)
+        SecureField("Community", text: $model.community)
             .textFieldStyle(.roundedBorder)
             .frame(width: 110)
             .help("The community string: a read-only password set on the device. Many devices use public.")

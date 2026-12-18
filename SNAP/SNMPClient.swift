@@ -407,18 +407,24 @@ private struct ASN1Reader {
     static func readOID(_ body: Data) throws -> OID {
         guard !body.isEmpty else { throw SNMPError.badOID }
         var comps: [UInt32] = []
-        let first = body[body.startIndex]
-        comps.append(UInt32(first / 40))
-        comps.append(UInt32(first % 40))
         var acc: UInt32 = 0
-        for i in 1..<body.count {
-            let b = body[body.startIndex + i]
+        for b in body {
             acc = (acc << 7) | UInt32(b & 0x7F)
             if b & 0x80 == 0 {
-                comps.append(acc)
+                if comps.isEmpty {
+                    // X.690: the first subidentifier is 40*a + b and can be
+                    // more than one byte. Arcs 0 and 1 take b < 40; anything
+                    // from 80 up belongs to arc 2 (2.999 is 1079).
+                    let a: UInt32 = acc < 40 ? 0 : (acc < 80 ? 1 : 2)
+                    comps.append(a)
+                    comps.append(acc - 40 * a)
+                } else {
+                    comps.append(acc)
+                }
                 acc = 0
             }
         }
+        guard !comps.isEmpty else { throw SNMPError.badOID }
         return OID(comps)
     }
 
@@ -1082,8 +1088,10 @@ enum SysObjectIDDatabase {
 
         // Juniper — enterprise 2636
         (OID([1,3,6,1,4,1,2636]),   Entry(vendor: "Juniper Networks", role: .networkSwitch, model: nil)),
-        (OID([1,3,6,1,4,1,2636,1,1,1,2,29]),  Entry(vendor: "Juniper Networks", role: .firewall, model: "SRX")),
-        (OID([1,3,6,1,4,1,2636,1,1,1,2,57]),  Entry(vendor: "Juniper Networks", role: .accessPoint, model: "Mist AP")),
+        // jnxProductName 29 and 57 in JUNIPER-CHASSIS-DEFINES-MIB are MX
+        // routers (MX240, MX80), not SRX firewalls or Mist APs.
+        (OID([1,3,6,1,4,1,2636,1,1,1,2,29]),  Entry(vendor: "Juniper Networks", role: .router, model: "MX240")),
+        (OID([1,3,6,1,4,1,2636,1,1,1,2,57]),  Entry(vendor: "Juniper Networks", role: .router, model: "MX80")),
 
         // Arista — enterprise 30065
         (OID([1,3,6,1,4,1,30065]),  Entry(vendor: "Arista Networks", role: .networkSwitch, model: nil)),
@@ -1093,7 +1101,10 @@ enum SysObjectIDDatabase {
 
         // HP / HPE / 3Com / Aruba
         (OID([1,3,6,1,4,1,11]),     Entry(vendor: "HP / HPE", role: .networkSwitch, model: nil)),
-        (OID([1,3,6,1,4,1,11,2,3,7,11]),  Entry(vendor: "HP", role: .printer, model: "JetDirect")),
+        // 11.2.3.7.11 is the ProCurve / Aruba switch family; printers
+        // (JetDirect) report under 11.2.3.9.1.
+        (OID([1,3,6,1,4,1,11,2,3,7,11]),  Entry(vendor: "HP / HPE", role: .networkSwitch, model: "ProCurve / Aruba")),
+        (OID([1,3,6,1,4,1,11,2,3,9,1]),   Entry(vendor: "HP", role: .printer, model: "JetDirect")),
         (OID([1,3,6,1,4,1,14823]),  Entry(vendor: "Aruba Networks", role: .accessPoint, model: nil)),
         (OID([1,3,6,1,4,1,25506]),  Entry(vendor: "H3C", role: .networkSwitch, model: nil)),
 

@@ -40,6 +40,29 @@
 		<string>_smb._tcp</string>
 		<string>_printer._tcp</string>
 		<string>_ipp._tcp</string>
+		<string>_https._tcp</string>
+		<string>_sftp-ssh._tcp</string>
+		<string>_airplay._tcp</string>
+		<string>_raop._tcp</string>
+		<string>_spotify-connect._tcp</string>
+		<string>_googlecast._tcp</string>
+		<string>_hap._tcp</string>
+		<string>_net-assistant._udp</string>
+		<string>_rfb._tcp</string>
+		<string>_daap._tcp</string>
+		<string>_adisk._tcp</string>
+		<string>_appletv-v2._tcp</string>
+		<string>_airport._tcp</string>
+		<string>_amzn-wplay._tcp</string>
+		<string>_androidtvremote2._tcp</string>
+		<string>_companion-link._tcp</string>
+		<string>_device-info._tcp</string>
+		<string>_ipps._tcp</string>
+		<string>_pdl-datastream._tcp</string>
+		<string>_sonos._tcp</string>
+		<string>_unifi-protect._tcp</string>
+		<string>_unifi._tcp</string>
+		<string>_workstation._tcp</string>
 	</array>
 	<key>NSHumanReadableCopyright</key>
 	<string>Copyright © 2025–2026 Sevag Bardakjian. Licensed under the GNU GPL v3.</string>
@@ -53,9 +76,5 @@
 	<string></string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
-	<key>com.apple.security.network.client</key>
-	<true/>
-	<key>com.apple.security.network.server</key>
-	<false/>
 </dict>
 </plist>

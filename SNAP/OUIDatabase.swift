@@ -52,7 +52,20 @@ enum OUIDatabase {
 
     // MARK: - Normalization
 
-    private static func normalize(_ mac: String) -> String? {
+    /// The MAC as aa:bb:cc:dd:ee:ff with every byte two digits, or nil if it
+    /// isn't a full MAC. macOS `arp` drops leading zeros (`0:1e:c2:a:b:c`),
+    /// so anything shown or looked up from arp output goes through here.
+    static func paddedMAC(_ mac: String) -> String? {
+        SNMPWhereIs.parseMAC(mac).map(SNMPWhereIs.formatMAC)
+    }
+
+    /// The registry key: the first three bytes as six uppercase hex digits.
+    static func normalize(_ mac: String) -> String? {
+        // A full MAC in any form, including arp's one-digit bytes.
+        if let b = SNMPWhereIs.parseMAC(mac) {
+            return String(format: "%02X%02X%02X", b[0], b[1], b[2])
+        }
+        // Anything else (for example a bare prefix): strip the separators.
         let cleaned = mac.replacingOccurrences(of: ":", with: "")
                          .replacingOccurrences(of: "-", with: "")
                          .replacingOccurrences(of: ".", with: "")

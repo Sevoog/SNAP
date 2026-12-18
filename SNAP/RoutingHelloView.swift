@@ -71,6 +71,10 @@ final class RoutingHelloModel: ObservableObject {
     @Published var errorMessage: String?
 
     private var groups: [NWConnectionGroup] = []
+    /// Which protocol each live group listens for
+    private var groupProtos: [ObjectIdentifier: RoutingSpeaker.Proto] = [:]
+    /// Protocols whose listener failed while the others kept working
+    private var failedProtos: [RoutingSpeaker.Proto] = []
 
     deinit {
         // Backstop if the model deallocates while listening — cancel() is
@@ -81,6 +85,7 @@ final class RoutingHelloModel: ObservableObject {
     func start() {
         guard !isListening else { return }
         errorMessage = nil
+        failedProtos = []
         speakers.removeAll()
         packetCount = 0
         startedAt = Date()
@@ -92,9 +97,13 @@ final class RoutingHelloModel: ObservableObject {
         ]
 
         // One group failing (two share UDP 1985) shouldn't silence the others
-        for (groupAddr, port, _, parser) in configs {
-            if let g = try? joinMulticast(groupAddr: groupAddr, port: port, parser: parser) {
+        var failed: [RoutingSpeaker.Proto] = []
+        for (groupAddr, port, proto, parser) in configs {
+            if let g = try? joinMulticast(groupAddr: groupAddr, port: port, proto: proto, parser: parser) {
                 groups.append(g)
+                groupProtos[ObjectIdentifier(g)] = proto
+            } else {
+                failed.append(proto)
             }
         }
         guard !groups.isEmpty else {
@@ -102,6 +111,25 @@ final class RoutingHelloModel: ObservableObject {
             return
         }
         isListening = true
+        for proto in failed { partlyFailed(proto) }
+    }
+
+    /// One listener failed but others still work: keep them and say plainly
+    /// which protocol won't show up.
+    private func partlyFailed(_ proto: RoutingSpeaker.Proto) {
+        if !failedProtos.contains(proto) { failedProtos.append(proto) }
+        let working = groups.compactMap { groupProtos[ObjectIdentifier($0)] }
+        errorMessage = Self.partialFailureMessage(failed: failedProtos, working: working)
+    }
+
+    /// "SNAP couldn't listen for HSRPv2, so those routers won't show up here. Still listening for HSRPv1 and GLBP."
+    nonisolated static func partialFailureMessage(failed: [RoutingSpeaker.Proto], working: [RoutingSpeaker.Proto]) -> String {
+        func list(_ protos: [RoutingSpeaker.Proto]) -> String {
+            let names = RoutingSpeaker.Proto.allCases.filter(protos.contains).map(\.rawValue)
+            guard names.count > 1, let last = names.last else { return names.first ?? "" }
+            return names.dropLast().joined(separator: ", ") + (names.count > 2 ? ", and " : " and ") + last
+        }
+        return "SNAP couldn't listen for \(list(failed)), so those routers won't show up here. Still listening for \(list(working))."
     }
 
     static let listenFailedMessage = "SNAP couldn't listen for router hellos on this network. Check that SNAP is allowed Local Network access in System Settings > Privacy & Security, then press Listen again."
@@ -129,11 +157,13 @@ final class RoutingHelloModel: ObservableObject {
     func stop() {
         for g in groups { g.cancel() }
         groups.removeAll()
+        groupProtos.removeAll()
         isListening = false
     }
 
     private func joinMulticast(groupAddr: String,
                                port: UInt16,
+                               proto: RoutingSpeaker.Proto,
                                parser: @escaping (Data, String) -> RoutingSpeaker?) throws -> NWConnectionGroup {
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
             throw NSError(domain: "RoutingHello", code: 1,
@@ -167,7 +197,8 @@ final class RoutingHelloModel: ObservableObject {
                 guard let self, let group, self.groups.contains(where: { $0 === group }) else { return }
                 group.cancel()
                 self.groups.removeAll { $0 === group }
-                if self.groups.isEmpty { self.listenFailed() }
+                self.groupProtos[ObjectIdentifier(group)] = nil
+                if self.groups.isEmpty { self.listenFailed() } else { self.partlyFailed(proto) }
             }
         }
         group.start(queue: DispatchQueue.global(qos: .utility))
@@ -230,25 +261,30 @@ func parseHSRPv2(_ data: Data, _ src: String) -> RoutingSpeaker? {
         let type = b[i]
         let length = Int(b[i + 1])
         if length == 0 || i + 2 + length > b.count { break }
-        if type == 0x01 && length >= 38 {
-            // Group State TLV layout from packet captures:
-            // ver(1) opCode(1) state(1) ipVer(1) group(2) ...
-            // priority is at offset i+11, vip-byte-count varies.
+        if type == 0x01 && length >= 40 {
+            // Group State TLV (length 40), offsets from the TLV start, as
+            // Wireshark's HSRP dissector reads it:
+            //   +2 version, +3 opcode, +4 state, +5 IP version, +6 group (2),
+            //   +8 identifier (6, the sender's MAC), +14 priority (4),
+            //   +18 hello time (4), +22 hold time (4), +26 virtual IP (16;
+            //   an IPv4 address uses the first 4 bytes).
             let state = b[i + 4]
+            let ipVersion = b[i + 5]
             let groupHi = b[i + 6], groupLo = b[i + 7]
             let groupNum = (Int(groupHi) << 8) | Int(groupLo)
-            let priority = b[i + 11]
-            // Virtual IPv4 is at offset i + 16 in most encodings.
+            let priority = b[(i+14)..<(i+18)].reduce(0) { ($0 << 8) | Int($1) }
             var vip = "—"
-            if length >= 22 {
-                vip = b[(i+16)..<(i+20)].map(String.init).joined(separator: ".")
+            if ipVersion == 4 {
+                vip = b[(i+26)..<(i+30)].map(String.init).joined(separator: ".")
+            } else if ipVersion == 6, let v6 = IPv6Address(Data(b[(i+26)..<(i+42)])) {
+                vip = "\(v6)"
             }
             return RoutingSpeaker(
                 id: "HSRPv2|\(src)|\(groupNum)",
                 proto: .hsrpV2,
                 sourceIP: src,
                 group: groupNum,
-                priority: Int(priority),
+                priority: priority,
                 state: hsrpStateLabel(state),
                 virtualIP: vip,
                 lastSeen: Date()
@@ -292,13 +328,23 @@ func parseGLBP(_ data: Data, _ src: String) -> RoutingSpeaker? {
         let type = b[i]
         let length = Int(b[i + 1])
         if length < 2 || i + length > b.count { break }
-        if type == 1 && length >= 12 {           // Hello TLV
+        if type == 1 && length >= 6 {            // Hello TLV
+            // Offsets from the TLV start, as Wireshark's GLBP dissector reads
+            // them: +3 VG state, +5 priority, +22 address type (1 = IPv4,
+            // 2 = IPv6), +23 address length, +24 virtual IP.
             sawHello = true
-            state = glbpStateLabel(b[i + 6])
-            priority = Int(b[i + 7])
-            // Hello can include a virtual IPv4 address near the tail.
-            if length >= 18 {
-                vip = b[(i+length-4)..<(i+length)].map(String.init).joined(separator: ".")
+            state = glbpStateLabel(b[i + 3])
+            priority = Int(b[i + 5])
+            if length >= 24 {
+                let addrType = b[i + 22], addrLen = Int(b[i + 23])
+                if 24 + addrLen <= length {
+                    let addr = b[(i+24)..<(i+24+addrLen)]
+                    if addrType == 1 && addrLen == 4 {
+                        vip = addr.map(String.init).joined(separator: ".")
+                    } else if addrType == 2 && addrLen == 16, let v6 = IPv6Address(Data(addr)) {
+                        vip = "\(v6)"
+                    }
+                }
             }
             break
         }

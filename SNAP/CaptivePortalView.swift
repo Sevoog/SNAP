@@ -12,7 +12,8 @@
 //   1. Captive portal probes (Apple, Cloudflare, Google, MS, Firefox)
 //   2. DNS hijacking (NXDOMAIN test + system-resolver vs DoH comparison)
 //   3. Transparent proxy (strict generate_204 + Via/X-Cache header sniff)
-//   4. Outbound port blocking (TCP connect to common ports against known hosts)
+//   4. Outbound port blocking (TCP connect to common ports against known hosts,
+//      plus a STUN request over UDP 3478)
 //
 // Each category has its own status; an overall verdict aggregates them.
 
@@ -152,11 +153,15 @@ private struct CategorySectionView: View {
 // MARK: - Status / Verdict types
 
 enum HealthStatus {
-    case pending, ok, warning, fail
+    /// `.info` is a neutral result that is expected on most networks (for
+    /// example outbound port 25 blocked by a home provider). It counts like
+    /// a pass toward the category and the overall verdict.
+    case pending, ok, info, warning, fail
     var label: String {
         switch self {
         case .pending: return "Checking…"
         case .ok:      return "Pass"
+        case .info:    return "Blocked"
         case .warning: return "Suspicious"
         case .fail:    return "Fail"
         }
@@ -165,6 +170,7 @@ enum HealthStatus {
         switch self {
         case .pending: return NS.text3
         case .ok:      return NS.green
+        case .info:    return NS.text2
         case .warning: return NS.amber
         case .fail:    return NS.red
         }
@@ -173,6 +179,7 @@ enum HealthStatus {
         switch self {
         case .pending: return 0
         case .ok:      return 0
+        case .info:    return 0
         case .warning: return 1
         case .fail:    return 2
         }
@@ -215,9 +222,11 @@ struct HealthCategory {
         let pass = checks.filter { $0.status == .ok }.count
         let warn = checks.filter { $0.status == .warning }.count
         let fail = checks.filter { $0.status == .fail }.count
+        let info = checks.filter { $0.status == .info }.count
         if checks.contains(where: { $0.status == .pending }) { return "running…" }
         var bits: [String] = []
         if pass > 0 { bits.append("\(pass) pass") }
+        if info > 0 { bits.append("\(info) blocked (normal)") }
         if warn > 0 { bits.append("\(warn) warn") }
         if fail > 0 { bits.append("\(fail) fail") }
         return bits.joined(separator: " · ")
@@ -240,7 +249,7 @@ final class NetworkHealthModel: ObservableObject {
         icon: "arrow.triangle.swap",
         checks: [
             HealthCheck(label: "NXDOMAIN test",        detail: "Resolve a guaranteed-invalid .invalid domain. ISPs that hijack NXDOMAIN will return an IP.",     status: .pending, result: "—"),
-            HealthCheck(label: "Localhost protection", detail: "Resolve localhost — should always be 127.0.0.1.",                                                  status: .pending, result: "—"),
+            HealthCheck(label: "Localhost lookup",     detail: "Look up localhost. It should be 127.0.0.1. macOS answers this itself, so it checks this Mac's settings, not the network's DNS server.", status: .pending, result: "—"),
             HealthCheck(label: "DoH comparison",       detail: "Compare system resolver vs Cloudflare DoH for example.com.",                                       status: .pending, result: "—"),
         ]
     )
@@ -259,8 +268,8 @@ final class NetworkHealthModel: ObservableObject {
         title: "Outbound Port Blocking",
         icon: "network",
         checks: PortBlockingChecks.checks.map { c in
-            HealthCheck(label: "TCP \(c.port) \(c.serviceName)",
-                        detail: "Connect to \(c.host):\(c.port).",
+            HealthCheck(label: c.label,
+                        detail: c.detail,
                         status: .pending,
                         result: "—")
         }
@@ -482,6 +491,8 @@ private enum PortalProbes {
         cfg.httpShouldSetCookies = false
         cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         let session = URLSession(configuration: cfg, delegate: NoRedirectDelegate.shared, delegateQueue: nil)
+        // A session keeps itself and its delegate alive until invalidated
+        defer { session.finishTasksAndInvalidate() }
 
         do {
             let (data, resp) = try await session.data(for: req)
@@ -512,7 +523,7 @@ private enum PortalProbes {
 
 // MARK: - Probes: DNS Hijacking
 
-private enum DNSHijackProbes {
+enum DNSHijackProbes {
     struct ProbeResult { let status: HealthStatus; let result: String }
 
     /// Resolve a random `.invalid` subdomain via the system resolver. The
@@ -529,19 +540,23 @@ private enum DNSHijackProbes {
         return ProbeResult(status: .fail, result: "Hijacked → \(ips.joined(separator: ", "))")
     }
 
-    /// `localhost` must resolve to 127.0.0.1 / ::1. Anything else means a
-    /// resolver is wildcard-rewriting or DNS-poisoning the namespace.
+    /// `localhost` must resolve to 127.0.0.1. macOS never sends this name to
+    /// a DNS server (RFC 6761): it comes from /etc/hosts or the system's own
+    /// answer. So a wrong answer is a setting on this Mac, not the network
+    /// hijacking DNS, and shows as a warning rather than a fail.
     static func localhostTest() async -> ProbeResult {
-        let ips = await systemResolveIPv4("localhost")
-        let expected: Set<String> = ["127.0.0.1"]
+        localhostResult(await systemResolveIPv4("localhost"))
+    }
+
+    static func localhostResult(_ ips: [String]) -> ProbeResult {
         let got = Set(ips)
         if got.isEmpty {
-            return ProbeResult(status: .warning, result: "system resolver couldn't resolve localhost")
+            return ProbeResult(status: .warning, result: "this Mac couldn't look up localhost")
         }
-        if got.isSubset(of: expected) {
+        if got.isSubset(of: ["127.0.0.1"]) {
             return ProbeResult(status: .ok, result: ips.joined(separator: ", "))
         }
-        return ProbeResult(status: .fail, result: "Unexpected → \(ips.joined(separator: ", "))")
+        return ProbeResult(status: .warning, result: "localhost points to \(ips.joined(separator: ", ")). Check /etc/hosts on this Mac.")
     }
 
     /// Compare system resolver against Cloudflare DoH (1.1.1.1). Geo-load
@@ -629,6 +644,8 @@ private enum ProxyProbes {
         req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         let cfg = URLSessionConfiguration.ephemeral
         let session = URLSession(configuration: cfg, delegate: NoRedirectDelegate.shared, delegateQueue: nil)
+        // A session keeps itself and its delegate alive until invalidated
+        defer { session.finishTasksAndInvalidate() }
         do {
             let (data, resp) = try await session.data(for: req)
             guard let http = resp as? HTTPURLResponse else {
@@ -654,6 +671,8 @@ private enum ProxyProbes {
         req.timeoutInterval = 5
         let cfg = URLSessionConfiguration.ephemeral
         let session = URLSession(configuration: cfg, delegate: NoRedirectDelegate.shared, delegateQueue: nil)
+        // A session keeps itself and its delegate alive until invalidated
+        defer { session.finishTasksAndInvalidate() }
         do {
             let (_, resp) = try await session.data(for: req)
             guard let http = resp as? HTTPURLResponse else {
@@ -706,11 +725,25 @@ private enum ProxyProbes {
 
 // MARK: - Probes: Port Blocking
 
-private enum PortBlockingChecks {
+enum PortBlockingChecks {
     struct Check {
         let port: UInt16
         let host: String
         let serviceName: String
+        /// Send a STUN Binding request over UDP instead of a TCP connect.
+        /// Google's STUN servers answer over UDP only, so a TCP connect to
+        /// them fails on every network.
+        var udpSTUN = false
+        /// Blocking is expected and harmless here (outbound SMTP on port 25,
+        /// which nearly every home provider blocks to stop spam). A blocked
+        /// result is shown as neutral information, never as a failure.
+        var blockedIsNormal = false
+
+        var label: String { "\(udpSTUN ? "UDP" : "TCP") \(port) \(serviceName)" }
+        var detail: String {
+            udpSTUN ? "Send a STUN request to \(host):\(port) over UDP and wait for the answer."
+                    : "Connect to \(host):\(port)."
+        }
     }
 
     /// Curated set of ports networks commonly filter. Each host is known
@@ -718,7 +751,7 @@ private enum PortBlockingChecks {
     /// blocking outbound, not the host being down.
     static let checks: [Check] = [
         Check(port: 22,    host: "github.com",        serviceName: "SSH"),
-        Check(port: 25,    host: "smtp.gmail.com",    serviceName: "SMTP"),
+        Check(port: 25,    host: "smtp.gmail.com",    serviceName: "SMTP", blockedIsNormal: true),
         Check(port: 53,    host: "1.1.1.1",           serviceName: "DNS"),
         Check(port: 80,    host: "cloudflare.com",    serviceName: "HTTP"),
         Check(port: 443,   host: "cloudflare.com",    serviceName: "HTTPS"),
@@ -726,27 +759,47 @@ private enum PortBlockingChecks {
         Check(port: 587,   host: "smtp.gmail.com",    serviceName: "Submission"),
         Check(port: 993,   host: "imap.gmail.com",    serviceName: "IMAPS"),
         Check(port: 995,   host: "pop.gmail.com",     serviceName: "POP3S"),
-        Check(port: 3478,  host: "stun.l.google.com", serviceName: "STUN"),
+        Check(port: 3478,  host: "stun.l.google.com", serviceName: "STUN", udpSTUN: true),
     ]
 
-    /// The last element is true when the TCP connect succeeded.
+    /// The last element is true when the TCP connect succeeded (or the STUN
+    /// server answered).
     static func run(index: Int, check: Check) async -> (Int, HealthStatus, String, Bool) {
-        let (ok, ms, resolved) = await tcpConnect(host: check.host, port: check.port, timeout: 3.0)
-        if ok {
-            return (index, .ok, "open · \(Int(ms)) ms", true)
+        let (ok, ms, resolved): (Bool, Double, Bool)
+        if check.udpSTUN {
+            let host = check.host, port = check.port
+            (ok, ms, resolved) = await withCheckedContinuation { cont in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    cont.resume(returning: STUNProbe.run(host: host, port: port, timeout: 3.0))
+                }
+            }
+        } else {
+            (ok, ms, resolved) = await tcpConnect(host: check.host, port: check.port, timeout: 3.0)
+        }
+        let (status, result) = outcome(for: check, connected: ok, ms: ms, resolved: resolved)
+        return (index, status, result, ok)
+    }
+
+    /// The status and result text for one finished check.
+    static func outcome(for check: Check, connected: Bool, ms: Double, resolved: Bool) -> (HealthStatus, String) {
+        if connected {
+            return (.ok, check.udpSTUN ? "answered · \(Int(ms)) ms" : "open · \(Int(ms)) ms")
         }
         // No address for the host means DNS failed: the port was never tried,
         // so calling it blocked would be wrong
         if !resolved {
-            return (index, .warning, "couldn't look up \(check.host), port not tested", false)
+            return (.warning, "couldn't look up \(check.host), port not tested")
+        }
+        if check.blockedIsNormal {
+            return (.info, "Blocked (normal for home connections)")
         }
         // 443 / 80 to a major CDN failing is essentially a network outage;
         // surface this differently from "intentionally blocked".
         let severity: HealthStatus = (check.port == 80 || check.port == 443) ? .warning : .fail
-        return (index, severity, "blocked or unreachable", false)
+        return (severity, "blocked or unreachable")
     }
 
-    /// TCP connect with timeout via non-blocking socket + select().
+    /// TCP connect with timeout via non-blocking socket + poll().
     private static func tcpConnect(host: String, port: UInt16, timeout: TimeInterval) async -> (ok: Bool, ms: Double, resolved: Bool) {
         await withCheckedContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -755,7 +808,7 @@ private enum PortBlockingChecks {
         }
     }
 
-    private static func blockingConnect(host: String, port: UInt16, timeout: TimeInterval) -> (Bool, Double, Bool) {
+    static func blockingConnect(host: String, port: UInt16, timeout: TimeInterval) -> (Bool, Double, Bool) {
         // Resolve host first via getaddrinfo (one IP — try A records only)
         var hints = addrinfo()
         hints.ai_family = AF_INET
@@ -778,15 +831,13 @@ private enum PortBlockingChecks {
         if cr == 0 {
             return (true, Date().timeIntervalSince(t0) * 1000, true)
         }
-        // EINPROGRESS = in-flight; wait via select
+        // EINPROGRESS = in-flight; wait via poll. select() and its fixed
+        // 1024-bit fd_set can't hold a socket numbered 1024 or higher.
         guard errno == EINPROGRESS else { return (false, 0, true) }
 
-        var writeSet = fd_set()
-        SnapFDZero(&writeSet)
-        SnapFDSet(sock, &writeSet)
-        var tv = timeval(tv_sec: Int(timeout), tv_usec: Int32((timeout - Double(Int(timeout))) * 1_000_000))
-        let sel = select(sock + 1, nil, &writeSet, nil, &tv)
-        guard sel > 0 else { return (false, 0, true) }
+        var pfd = pollfd(fd: sock, events: Int16(POLLOUT), revents: 0)
+        let ready = poll(&pfd, 1, Int32(timeout * 1000))
+        guard ready > 0 else { return (false, 0, true) }
 
         // Verify the connect actually succeeded (SO_ERROR == 0)
         var so_err: Int32 = 0
@@ -799,23 +850,88 @@ private enum PortBlockingChecks {
     }
 }
 
-// FD_ZERO / FD_SET aren't directly importable to Swift; replicate by hand
-// using the published layout of fd_set (a fixed-size bitfield).
-private func SnapFDZero(_ set: inout fd_set) {
-    set.fds_bits = (0, 0, 0, 0, 0, 0, 0, 0,
-                    0, 0, 0, 0, 0, 0, 0, 0,
-                    0, 0, 0, 0, 0, 0, 0, 0,
-                    0, 0, 0, 0, 0, 0, 0, 0)
-}
+// MARK: - Probe: STUN over UDP
 
-private func SnapFDSet(_ fd: Int32, _ set: inout fd_set) {
-    let intOffset = Int(fd) / 32
-    let bitOffset = Int(fd) % 32
-    let mask: Int32 = 1 << bitOffset
-    withUnsafeMutablePointer(to: &set.fds_bits) { ptr in
-        ptr.withMemoryRebound(to: Int32.self, capacity: 32) { p in
-            p[intOffset] |= mask
+/// A STUN Binding request (RFC 5389) over UDP. Every STUN server answers it,
+/// so a reply proves outbound UDP to that port works. The reply carries this
+/// Mac's public address; SNAP checks only the header and ignores the rest.
+enum STUNProbe {
+    static let magicCookie: [UInt8] = [0x21, 0x12, 0xA4, 0x42]
+
+    /// The 20-byte request: type 0x0001 (Binding), length 0, cookie, ID.
+    static func bindingRequest(transactionID: [UInt8]) -> [UInt8] {
+        [0x00, 0x01, 0x00, 0x00] + magicCookie + transactionID
+    }
+
+    /// True when `reply` is a Binding success response (type 0x0101) that
+    /// carries the magic cookie and the request's transaction ID.
+    static func isBindingSuccess(_ reply: [UInt8], transactionID: [UInt8]) -> Bool {
+        guard reply.count >= 20, transactionID.count == 12 else { return false }
+        return reply[0] == 0x01 && reply[1] == 0x01
+            && Array(reply[4..<8]) == magicCookie
+            && Array(reply[8..<20]) == transactionID
+    }
+
+    /// Blocking. Sends the request, and once more halfway through `timeout`
+    /// in case one UDP packet was lost. Returns whether a matching answer
+    /// came back, the time since the last send, and whether `host` resolved.
+    static func run(host: String, port: UInt16, timeout: TimeInterval) -> (Bool, Double, Bool) {
+        var hints = addrinfo()
+        hints.ai_family = AF_INET
+        hints.ai_socktype = SOCK_DGRAM
+        var res: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, String(port), &hints, &res) == 0, let r = res else { return (false, 0, false) }
+        defer { freeaddrinfo(r) }
+
+        let sock = Darwin.socket(r.pointee.ai_family, r.pointee.ai_socktype, r.pointee.ai_protocol)
+        guard sock >= 0 else { return (false, 0, true) }
+        defer { Darwin.close(sock) }
+        // A connected UDP socket only receives from that server
+        guard Darwin.connect(sock, r.pointee.ai_addr, r.pointee.ai_addrlen) == 0 else { return (false, 0, true) }
+
+        // Each send gets its own transaction ID, so a late answer to the
+        // first send is timed from the first send, not from the re-send
+        func newTransactionID() -> [UInt8] {
+            var id = [UInt8](repeating: 0, count: 12)
+            arc4random_buf(&id, id.count)
+            return id
         }
+        var sends: [(id: [UInt8], at: Date)] = []
+        func send() {
+            let id = newTransactionID()
+            sends.append((id, Date()))
+            _ = bindingRequest(transactionID: id).withUnsafeBytes { Darwin.send(sock, $0.baseAddress, $0.count, 0) }
+        }
+
+        let deadline = Date().addingTimeInterval(timeout)
+        let resendAt = Date().addingTimeInterval(timeout / 2)
+        var resent = false
+        send()
+
+        var buf = [UInt8](repeating: 0, count: 1500)
+        while Date() < deadline {
+            let until = resent ? deadline : resendAt
+            var pfd = pollfd(fd: sock, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&pfd, 1, Int32(max(0, until.timeIntervalSinceNow) * 1000))
+            if ready > 0 {
+                let n = buf.withUnsafeMutableBytes { Darwin.recv(sock, $0.baseAddress, $0.count, 0) }
+                if n > 0 {
+                    let reply = Array(buf.prefix(n))
+                    if let match = sends.first(where: { isBindingSuccess(reply, transactionID: $0.id) }) {
+                        return (true, Date().timeIntervalSince(match.at) * 1000, true)
+                    }
+                }
+                // Anything else (a stray packet, or an ICMP "port unreachable"
+                // reported as a failed recv) is not an answer: keep waiting
+            } else if ready < 0 && errno != EINTR {
+                break
+            }
+            if !resent && Date() >= resendAt {
+                resent = true
+                send()
+            }
+        }
+        return (false, 0, true)
     }
 }
 

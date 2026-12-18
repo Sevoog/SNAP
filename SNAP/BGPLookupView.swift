@@ -36,30 +36,41 @@ final class BGPLookupModel: ObservableObject {
     @Published var result: BGPResult?
     @Published var errorMessage: String?
     @Published var isRunning = false
+    /// Identifies the current lookup, so only its answer is shown
+    private var runID = UUID()
 
     nonisolated static let resolver = "8.8.8.8"
 
-    func lookup() {
+    /// Starts a lookup unless one is already running (Return in the field
+    /// used to start a second one, and whichever finished last won).
+    /// Returns false when nothing was started.
+    @discardableResult
+    func lookup() -> Bool {
+        let trimmed = query.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, !isRunning else { return false }
         errorMessage = nil
         result = nil
-        let trimmed = query.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty else { return }
         isRunning = true
+        let run = UUID()
+        runID = run
 
         Task {
             do {
                 let r = try await Self.fullLookup(for: trimmed)
                 await MainActor.run {
+                    guard self.runID == run else { return }
                     self.result = r
                     self.isRunning = false
                 }
             } catch {
                 await MainActor.run {
+                    guard self.runID == run else { return }
                     self.errorMessage = "\(error.localizedDescription)"
                     self.isRunning = false
                 }
             }
         }
+        return true
     }
 
     // MARK: Two-step query
@@ -85,7 +96,16 @@ final class BGPLookupModel: ObservableObject {
                           userInfo: [NSLocalizedDescriptionKey: "Not a valid IP or ASN: \(input)"])
         }
 
-        let originText = try await txt(queryName)
+        let originText: String
+        do {
+            originText = try await txt(queryName)
+        } catch {
+            // No origin record means no network announces this address
+            // (private, reserved or unused). Say that instead of the raw
+            // DNS error ("NXDOMAIN").
+            if isNoRecord(error) { throw notAnnouncedError(input) }
+            throw error
+        }
         let parts = originText.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }
         // Format: ASN(s) | Prefix | CC | Registry | Allocated
         guard parts.count >= 5, let asn = UInt32(parts[0].split(separator: " ").first.map(String.init) ?? "") else {
@@ -110,6 +130,21 @@ final class BGPLookupModel: ObservableObject {
             registry: reg,
             allocated: allocated
         )
+    }
+
+    /// True when the lookup got a definite "no such record" answer, as
+    /// opposed to a timeout or a server problem.
+    nonisolated static func isNoRecord(_ error: Error) -> Bool {
+        if case DNSWireError.rcode(3) = error { return true }
+        let ns = error as NSError
+        return ns.domain == "BGPLookup" && ns.code == 3
+    }
+
+    nonisolated static func notAnnouncedError(_ ip: String) -> Error {
+        NSError(domain: "BGPLookup", code: 4, userInfo: [NSLocalizedDescriptionKey:
+            "\(ip) isn't announced on the internet, so it has no BGP route or AS number. "
+            + "Private addresses (like 10.x, 172.16 to 172.31, 192.168.x), reserved addresses "
+            + "and unused ones are never announced."])
     }
 
     // MARK: Single-query helpers
@@ -224,8 +259,7 @@ struct BGPLookupView: View {
 
     private func runBGP() {
         let v = model.query.trimmingCharacters(in: .whitespaces)
-        if !v.isEmpty { ToolHistory.shared.add(.bgp, v) }
-        model.lookup()
+        if model.lookup() { ToolHistory.shared.add(.bgp, v) }
     }
 
     private var toolbar: some View {

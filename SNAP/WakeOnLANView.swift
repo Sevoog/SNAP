@@ -78,7 +78,7 @@ enum WOLInput {
         let trimmedName = name.trimmingCharacters(in: .whitespaces)
         guard !trimmedName.isEmpty,
               let normalized = WakeOnLANSender.normalizedMAC(mac),
-              WakeOnLANSender.parseIPv4(broadcast) != nil,
+              WakeOnLANSender.parseBroadcast(broadcast) != nil,
               let p = WakeOnLANSender.parsePort(port) else { return nil }
         return WOLDevice(name: trimmedName, mac: normalized,
                          broadcastIP: broadcast.trimmingCharacters(in: .whitespaces),
@@ -210,7 +210,7 @@ struct WakeOnLANView: View {
         return !t.isEmpty && WakeOnLANSender.macBytes(t) == nil ? WOLInput.invalidMACMessage : nil
     }
     private var broadcastError: String? {
-        WakeOnLANSender.parseIPv4(newBroadcast) == nil ? WOLInput.invalidBroadcastMessage : nil
+        WakeOnLANSender.parseBroadcast(newBroadcast) == nil ? WOLInput.invalidBroadcastMessage : nil
     }
     private var portError: String? {
         WakeOnLANSender.parsePort(newPort) == nil ? WOLInput.invalidPortMessage : nil

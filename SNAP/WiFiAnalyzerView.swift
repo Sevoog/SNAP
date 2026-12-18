@@ -131,9 +131,18 @@ final class WiFiAnalyzerModel: ObservableObject {
     @Published var liveOn = false
     @Published var lastScan: Date?
 
-    /// Per-BSSID RSSI history (most recent last), capped.
-    @Published var rssiHistory: [String: [Double]] = [:]
+    /// One RSSI reading and the scan it came from.
+    struct RSSISample: Equatable {
+        let time: Date
+        let rssi: Double
+    }
+
+    /// Per-BSSID RSSI history (most recent last), covering the last
+    /// `historyCap` scans.
+    @Published var rssiHistory: [String: [RSSISample]] = [:]
     private let historyCap = 60
+    /// When each of the last `historyCap` scans ran, oldest first.
+    private var scanTimes: [Date] = []
 
     private var colorMap: [String: Int] = [:]
     private var nextColor = 0
@@ -167,6 +176,10 @@ final class WiFiAnalyzerModel: ObservableObject {
     }
 
     func scan() {
+        // Live's 5 s timer can fire while a slow scan (or a manual one) is
+        // still going. Overlapping scans could land out of order and clear
+        // the spinner early.
+        guard !isScanning else { return }
         isScanning = true
         error = ""
         errorNeedsLocation = false
@@ -182,8 +195,12 @@ final class WiFiAnalyzerModel: ObservableObject {
             }
             do {
                 let results = try iface.scanForNetworks(withSSID: nil)
-                let connSSID = iface.ssid()
-                let parsed = results.compactMap { Self.parse($0, connectedSSID: connSSID) }
+                // Identify the radio we are actually on. BSSID is exact; the
+                // channel is the fallback when BSSIDs are hidden.
+                let link = ConnectedLink(ssid: iface.ssid(), bssid: iface.bssid(),
+                                         channel: iface.wlanChannel()?.channelNumber,
+                                         band: iface.wlanChannel().map { WiFiBand.from($0.channelBand) })
+                let parsed = results.compactMap { Self.parse($0, link: link) }
                 DispatchQueue.main.async { self.apply(parsed) }
             } catch {
                 DispatchQueue.main.async { self.handle(error); self.isScanning = false }
@@ -218,13 +235,13 @@ final class WiFiAnalyzerModel: ObservableObject {
             else { colorMap[n.id] = nextColor; n.colorIndex = nextColor; nextColor += 1 }
             return n
         }
-        // Append to RSSI history (keyed by identity).
-        for n in list {
-            var h = rssiHistory[n.id] ?? []
-            h.append(Double(n.rssi))
-            if h.count > historyCap { h.removeFirst(h.count - historyCap) }
-            rssiHistory[n.id] = h
-        }
+        // Append to RSSI history (keyed by identity), forgetting access
+        // points not seen in the last `historyCap` scans, and their colours.
+        var history = rssiHistory
+        Self.record(Dictionary(list.map { ($0.id, Double($0.rssi)) }, uniquingKeysWith: { a, _ in a }),
+                    at: Date(), history: &history, scanTimes: &scanTimes, cap: historyCap)
+        rssiHistory = history
+        colorMap = colorMap.filter { history[$0.key] != nil }
         list.sort { $0.rssi > $1.rssi }
         networks = list
         connected = list.first(where: { $0.isConnected })
@@ -233,6 +250,23 @@ final class WiFiAnalyzerModel: ObservableObject {
         if list.isEmpty {
             error = "No networks found. Check System Settings → Privacy & Security → Location Services → SNAP"
             errorNeedsLocation = true
+        }
+    }
+
+    /// Adds one scan's readings and keeps only the last `cap` scans: older
+    /// samples go, and an access point with none left is dropped.
+    nonisolated static func record(_ readings: [String: Double], at time: Date,
+                                   history: inout [String: [RSSISample]],
+                                   scanTimes: inout [Date], cap: Int) {
+        scanTimes.append(time)
+        if scanTimes.count > cap { scanTimes.removeFirst(scanTimes.count - cap) }
+        for (id, rssi) in readings {
+            history[id, default: []].append(RSSISample(time: time, rssi: rssi))
+        }
+        guard let oldest = scanTimes.first else { return }
+        for (id, samples) in history {
+            let kept = samples.filter { $0.time >= oldest }
+            history[id] = kept.isEmpty ? nil : kept
         }
     }
 
@@ -258,19 +292,70 @@ final class WiFiAnalyzerModel: ObservableObject {
 
     // MARK: Parse one CWNetwork
 
-    nonisolated private static func parse(_ n: CWNetwork, connectedSSID: String?) -> WiFiNetwork? {
-        guard let ssid = n.ssid, let ch = n.wlanChannel else {
-            // Hidden network or no channel — still record if we have a BSSID.
-            guard let bssid = n.bssid else { return nil }
-            return WiFiNetwork(ssid: "(hidden)", bssid: bssid, vendor: OUIDatabase.lookup(bssid) ?? "—",
-                               rssi: n.rssiValue, noise: n.noiseMeasurement, channel: 0, band: .unknown,
-                               widthMHz: 20, security: "—", isEnterprise: false, pmf: false,
-                               generation: "—", modeString: "—", countryCode: n.countryCode ?? "",
-                               beacon: n.beaconInterval, isConnected: false, colorIndex: 0, lastSeen: Date())
+    /// What CWInterface reports about the current association. Any field can
+    /// be nil: SSID and BSSID need Location permission, and none are set when
+    /// Wi-Fi is not joined.
+    struct ConnectedLink: Equatable {
+        var ssid: String?
+        var bssid: String?
+        var channel: Int?
+        var band: WiFiBand?
+    }
+
+    /// Whether a scanned network is the radio this Mac is joined to. Matching
+    /// by name alone marks every access point and band that shares the name.
+    /// BSSID decides when both sides have one. Otherwise the name must match
+    /// along with the current channel (and band, since channel numbers repeat
+    /// across bands). With no channel known, the name alone is all there is.
+    nonisolated static func isConnected(ssid: String, bssid: String?, channel: Int, band: WiFiBand,
+                                        link: ConnectedLink) -> Bool {
+        if let mine = normalizedBSSID(link.bssid), let theirs = normalizedBSSID(bssid) {
+            return mine == theirs
         }
-        let band = WiFiBand.from(ch.channelBand)
+        guard let connSSID = link.ssid, ssid == connSSID else { return false }
+        guard let connChannel = link.channel else { return true }
+        guard channel == connChannel else { return false }
+        if let connBand = link.band, connBand != .unknown, band != .unknown { return band == connBand }
+        return true
+    }
+
+    /// Lowercased, zero-padded "aa:bb:cc:dd:ee:ff", or nil when the string is
+    /// not a usable MAC (missing, the dash placeholder, or all zeros).
+    nonisolated static func normalizedBSSID(_ s: String?) -> String? {
+        guard let s else { return nil }
+        let parts = s.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 6 else { return nil }
+        var octets: [UInt8] = []
+        for p in parts {
+            guard (1...2).contains(p.count), let v = UInt8(p, radix: 16) else { return nil }
+            octets.append(v)
+        }
+        guard octets.contains(where: { $0 != 0 }) else { return nil }
+        return octets.map { String(format: "%02x", $0) }.joined(separator: ":")
+    }
+
+    /// What one CWNetwork reports, as plain values so the row building can be tested.
+    struct ScanFields {
+        var ssid: String?
+        var bssid: String?
+        var rssi: Int
+        var noise: Int
+        var channel: Int?           // nil when macOS gave no channel
+        var band: WiFiBand
+        var widthMHz: Int
+        var security: String
+        var isEnterprise: Bool
+        var generation: String
+        var modeString: String
+        var countryCode: String
+        var beacon: Int
+    }
+
+    nonisolated private static func parse(_ n: CWNetwork, link: ConnectedLink) -> WiFiNetwork? {
+        let ch = n.wlanChannel
+        let band = ch.map { WiFiBand.from($0.channelBand) } ?? .unknown
         let width: Int = {
-            switch ch.channelWidth {
+            switch ch?.channelWidth {
             case .width20MHz: return 20
             case .width40MHz: return 40
             case .width80MHz: return 80
@@ -279,25 +364,68 @@ final class WiFiAnalyzerModel: ObservableObject {
             }
         }()
         let (sec, ent) = security(n)
-        let bssid = n.bssid ?? "—"
+        return network(from: ScanFields(
+            ssid: n.ssid, bssid: n.bssid, rssi: n.rssiValue, noise: n.noiseMeasurement,
+            channel: ch?.channelNumber, band: band, widthMHz: width,
+            security: sec, isEnterprise: ent,
+            generation: generation(n, band: band), modeString: modeString(n),
+            countryCode: n.countryCode ?? "", beacon: n.beaconInterval), link: link)
+    }
+
+    /// One table row. A hidden network (no name) keeps the channel, band and
+    /// security macOS reported for it, so it shows in the band and channel
+    /// views too. Without a name or a channel, a row needs a BSSID to tell it
+    /// apart; with neither, it's skipped as before.
+    nonisolated static func network(from f: ScanFields, link: ConnectedLink) -> WiFiNetwork? {
+        guard let ssid = f.ssid, let channel = f.channel else {
+            guard let bssid = f.bssid else { return nil }
+            // With no channel, the radio details aren't known either
+            let ch = f.channel
+            return WiFiNetwork(ssid: f.ssid ?? "(hidden)", bssid: bssid, vendor: OUIDatabase.lookup(bssid) ?? "—",
+                               rssi: f.rssi, noise: f.noise, channel: ch ?? 0,
+                               band: ch == nil ? .unknown : f.band,
+                               widthMHz: ch == nil ? 20 : f.widthMHz,
+                               security: ch == nil ? "—" : f.security,
+                               isEnterprise: ch != nil && f.isEnterprise,
+                               pmf: ch != nil && f.security.hasPrefix("WPA3"),
+                               generation: ch == nil ? "—" : f.generation,
+                               modeString: ch == nil ? "—" : f.modeString,
+                               countryCode: f.countryCode, beacon: f.beacon,
+                               // Only the exact BSSID can say a nameless radio is ours
+                               isConnected: ch != nil && normalizedBSSID(bssid) != nil
+                                   && normalizedBSSID(bssid) == normalizedBSSID(link.bssid),
+                               colorIndex: 0, lastSeen: Date())
+        }
+        let bssid = f.bssid ?? "—"
         return WiFiNetwork(
             ssid: ssid, bssid: bssid,
             vendor: OUIDatabase.lookup(bssid) ?? "—",
-            rssi: n.rssiValue, noise: n.noiseMeasurement,
-            channel: ch.channelNumber, band: band, widthMHz: width,
-            security: sec, isEnterprise: ent, pmf: sec.hasPrefix("WPA3"),
-            generation: generation(n, band: band), modeString: modeString(n),
-            countryCode: n.countryCode ?? "", beacon: n.beaconInterval,
-            isConnected: ssid == connectedSSID, colorIndex: 0, lastSeen: Date())
+            rssi: f.rssi, noise: f.noise,
+            channel: channel, band: f.band, widthMHz: f.widthMHz,
+            security: f.security, isEnterprise: f.isEnterprise, pmf: f.security.hasPrefix("WPA3"),
+            generation: f.generation, modeString: f.modeString,
+            countryCode: f.countryCode, beacon: f.beacon,
+            isConnected: isConnected(ssid: ssid, bssid: f.bssid, channel: channel,
+                                     band: f.band, link: link),
+            colorIndex: 0, lastSeen: Date())
     }
 
     nonisolated private static func security(_ n: CWNetwork) -> (String, Bool) {
-        if n.supportsSecurity(.wpa3Enterprise) { return ("WPA3-Ent", true) }
-        if n.supportsSecurity(.wpa3Personal)   { return ("WPA3 (SAE)", false) }
-        if n.supportsSecurity(.wpa2Enterprise) { return ("WPA2-Ent", true) }
-        if n.supportsSecurity(.wpa2Personal)   { return ("WPA2 (PSK)", false) }
-        if n.supportsSecurity(.wpaPersonal)    { return ("WPA", false) }
-        if n.supportsSecurity(.dynamicWEP) { return ("WEP", false) }
+        securityLabel { n.supportsSecurity($0) }
+    }
+
+    /// The strongest security a network offers, and whether it's Enterprise
+    /// (802.1X). Enhanced Open (OWE) is encrypted without a password, so it
+    /// isn't "Open".
+    nonisolated static func securityLabel(_ supports: (CWSecurity) -> Bool) -> (String, Bool) {
+        if supports(.wpa3Enterprise) { return ("WPA3-Ent", true) }
+        if supports(.wpa3Personal) || supports(.wpa3Transition) { return ("WPA3 (SAE)", false) }
+        if supports(.wpa2Enterprise) { return ("WPA2-Ent", true) }
+        if supports(.wpa2Personal)   { return ("WPA2 (PSK)", false) }
+        if supports(.wpaEnterprise) || supports(.wpaEnterpriseMixed) { return ("WPA-Ent", true) }
+        if supports(.wpaPersonal) || supports(.wpaPersonalMixed) { return ("WPA", false) }
+        if supports(.OWE) || supports(.oweTransition) { return ("Enhanced Open", false) }
+        if supports(.WEP) || supports(.dynamicWEP) { return ("WEP", false) }
         return ("Open", false)
     }
 
@@ -733,8 +861,23 @@ struct WiFiDetailsView: View {
 struct WiFiSignalView: View {
     let networks: [WiFiNetwork]
     let selected: WiFiNetwork?
-    let history: [String: [Double]]
+    let history: [String: [WiFiAnalyzerModel.RSSISample]]
     let selectID: (String) -> Void
+
+    /// Where a sample sits across the chart, 0 at `start` and 1 at `end`.
+    /// Plotted by time, so a network seen in only the last few scans covers
+    /// only the right-hand part, lined up with the others.
+    static func xFraction(_ t: Date, start: Date, end: Date) -> Double {
+        let span = end.timeIntervalSince(start)
+        guard span > 0 else { return 1 }
+        return min(1, max(0, t.timeIntervalSince(start) / span))
+    }
+
+    /// The left-edge label: how long ago the oldest scan on the chart ran.
+    static func ageLabel(_ seconds: TimeInterval) -> String {
+        let s = max(0, Int(seconds.rounded()))
+        return s < 60 ? "\(s) s ago" : "\(s / 60) min ago"
+    }
 
     /// The strongest ~15 networks (plus the selected one), to keep the
     /// chart legible instead of a 25-line tangle.
@@ -752,7 +895,7 @@ struct WiFiSignalView: View {
                 if hasSeries {
                     Canvas { ctx, size in drawSignal(ctx, size) }
                         .frame(height: 240).padding(.horizontal, 14).padding(.top, 12)
-                    if let s = selected { WiFiStatStrip.signal(s, history: history[s.id] ?? []) }
+                    if let s = selected { WiFiStatStrip.signal(s, history: (history[s.id] ?? []).map(\.rssi)) }
                     legend.padding(.horizontal, 14).padding(.bottom, 10)
                 } else {
                     VStack(spacing: 8) {
@@ -788,12 +931,17 @@ struct WiFiSignalView: View {
         let padL: CGFloat = 8, padB: CGFloat = 18, padT: CGFloat = 8, padR: CGFloat = 56
         // Auto-scale Y to the data range (±5 dB padding), clamped to -30…-95,
         // so stable signals still show their real variation.
-        let allVals = shown.flatMap { history[$0.id] ?? [] }
+        let allSamples = shown.flatMap { history[$0.id] ?? [] }
+        let allVals = allSamples.map(\.rssi)
+        let start = allSamples.map(\.time).min() ?? Date()
+        let end = allSamples.map(\.time).max() ?? start
         let dataMin = allVals.min() ?? -90, dataMax = allVals.max() ?? -40
         let lo = max(-95, dataMin - 5), hi = min(-30, dataMax + 5)
         let span = max(8, hi - lo)
         func y(_ r: Double) -> CGFloat { padT + CGFloat((hi - min(hi, max(lo, r))) / span) * (size.height - padT - padB) }
-        func x(_ i: Int, _ n: Int) -> CGFloat { padL + CGFloat(n <= 1 ? 0 : Double(i) / Double(n - 1)) * (size.width - padL - padR) }
+        func x(_ t: Date) -> CGFloat {
+            padL + CGFloat(Self.xFraction(t, start: start, end: end)) * (size.width - padL - padR)
+        }
 
         let plot = CGRect(x: padL, y: padT, width: size.width - padL - padR, height: size.height - padT - padB)
         // Soft signal-quality wash: strong (green) at top → weak (red) at bottom.
@@ -806,7 +954,7 @@ struct WiFiSignalView: View {
         for n in ordered {
             guard let h = history[n.id], h.count > 1 else { continue }
             let isSel = n.id == selected?.id
-            let pts = h.enumerated().map { CGPoint(x: x($0.offset, h.count), y: y($0.element)) }
+            let pts = h.map { CGPoint(x: x($0.time), y: y($0.rssi)) }
             let path = smoothPath(pts)
             if isSel {
                 var fill = path
@@ -824,17 +972,18 @@ struct WiFiSignalView: View {
             }
         }
         // Value pill for the selected network, at its line's right edge.
-        if let sel = selected, let h = history[sel.id], h.count > 1, let v = h.last {
-            let lx = x(h.count - 1, h.count), ly = y(v)
+        if let sel = selected, let h = history[sel.id], h.count > 1, let last = h.last {
+            let v = last.rssi
+            let lx = x(last.time), ly = y(v)
             let pill = CGRect(x: lx + 8, y: ly - 9, width: 42, height: 18)
             ctx.fill(Path(roundedRect: pill, cornerRadius: 5), with: .color(sel.color))
             ctx.draw(Text("\(Int(v))").font(.system(size: 10, weight: .bold, design: .monospaced))
                         .foregroundColor(Color(red: 0.04, green: 0.04, blue: 0.06)),
                      at: CGPoint(x: pill.midX, y: pill.midY))
         }
-        // Time axis labels. History is the last 60 scans (not seconds), each
-        // line stretched across the full width, so the left edge is its oldest scan.
-        ctx.draw(Text("oldest scan").font(.system(size: 9, design: .monospaced)).foregroundColor(NS.text3),
+        // Time axis labels. History is the last 60 scans, plotted by when
+        // each ran, so the left edge is the oldest scan on the chart.
+        ctx.draw(Text(Self.ageLabel(end.timeIntervalSince(start))).font(.system(size: 9, design: .monospaced)).foregroundColor(NS.text3),
                  at: CGPoint(x: padL + 2, y: size.height - 6), anchor: .leading)
         ctx.draw(Text("now").font(.system(size: 9, design: .monospaced)).foregroundColor(NS.text3),
                  at: CGPoint(x: size.width - padR - 4, y: size.height - 6), anchor: .trailing)
@@ -861,7 +1010,7 @@ struct WiFiSpectrumView: View {
                         .frame(height: 255).padding(.horizontal, 14).padding(.top, 12)
                     WiFiStatStrip.spectrum(selected, band: band, all: networks)
                     Text("Rectangles = real channel width · curve peak = signal")
-                        .font(.system(size: 10)).foregroundStyle(NS.text4).padding(.horizontal, 14).padding(.bottom, 10)
+                        .font(.system(size: 10)).foregroundStyle(NS.text3).padding(.horizontal, 14).padding(.bottom, 10)
                 }
             }
         }

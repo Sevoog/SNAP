@@ -24,6 +24,11 @@ struct Connection: Identifiable , Hashable {
     /// (the socket belongs to a process run by another user, like root)
     var localCut = false
     var remoteCut = false
+
+    /// The addresses as the table shows them: "…" on one cut short, so a
+    /// copy or export doesn't pass a shortened address off as a full one
+    var localShown: String { localCut ? localAddr + "…" : localAddr }
+    var remoteShown: String { remoteCut ? remoteAddr + "…" : remoteAddr }
 }
 
 final class ConnectionTableModel: ObservableObject {
@@ -37,6 +42,10 @@ final class ConnectionTableModel: ObservableObject {
     /// Set when the list came from SNAP's own read, not netstat
     @Published var sourceNote: String?
     private var timer: Timer?
+    /// Cut-short IPv6 rows that a read of every process couldn't fill in
+    /// last time. While the same rows are all that's left, a refresh skips
+    /// that read instead of repeating it every 3 seconds.
+    private var unresolvedIPv6: Set<String> = []
 
     var filtered: [Connection] {
         connections.filter { c in
@@ -49,13 +58,18 @@ final class ConnectionTableModel: ObservableObject {
         }
     }
 
+    /// The State menu's choices. A chosen state stays listed after a
+    /// refresh drops its last row, so the menu still shows what's picked.
     var allStates: [String] {
-        ["All"] + Array(Set(connections.map { $0.state })).sorted()
+        var states = Set(connections.map { $0.state })
+        if filterState != "All" { states.insert(filterState) }
+        return ["All"] + states.sorted()
     }
 
     func load() {
         guard !isLoading else { return }  // auto-refresh can tick faster than netstat returns
         isLoading = true
+        let skipFullScan = unresolvedIPv6
         Task {
             // Build results off-main-actor then hand to MainActor — no captured var mutation
             var netstat = self.runNetstat()
@@ -66,8 +80,9 @@ final class ConnectionTableModel: ObservableObject {
                !Self.parseNetstat(viaLaunchd).isEmpty {
                 netstat = viaLaunchd
             }
-            let result = Self.read(netstat: netstat)
+            let result = Self.read(netstat: netstat, skipFullScan: skipFullScan)
             await MainActor.run {
+                self.unresolvedIPv6 = result.unresolved
                 self.connections = result.rows
                 self.sourceNote = result.note
                 self.loadError = result.error
@@ -81,16 +96,20 @@ final class ConnectionTableModel: ObservableObject {
     /// as a blank table with no explanation; then the list comes from
     /// SNAP's own read of the sockets of apps running as you.
     static func read(netstat: String?,
-                                 ownConnections: () -> [Connection] = { SocketTable.connections() })
-        -> (rows: [Connection], note: String?, error: String?) {
+                     skipFullScan: Set<String> = [],
+                     ownConnections: () -> [Connection] = { SocketTable.connections() })
+        -> (rows: [Connection], note: String?, error: String?, unresolved: Set<String>) {
         let fromNetstat = netstat.map(parseNetstat) ?? []
-        if !fromNetstat.isEmpty { return (fillInIPv6(fromNetstat), nil, nil) }
-        let own = ownConnections()
-        if !own.isEmpty { return (own, WithheldLists.connectionsLimitedNote, nil) }
-        if netstat == nil {
-            return ([], nil, "SNAP couldn't read the connection list from macOS. Click Refresh to try again.")
+        if !fromNetstat.isEmpty {
+            let filled = fillInIPv6Tracked(fromNetstat, skipFullScan: skipFullScan)
+            return (filled.rows, nil, nil, filled.unresolved)
         }
-        return ([], nil, WithheldLists.connectionsMessage)
+        let own = ownConnections()
+        if !own.isEmpty { return (own, WithheldLists.connectionsLimitedNote, nil, []) }
+        if netstat == nil {
+            return ([], nil, "SNAP couldn't read the connection list from macOS. Click Refresh to try again.", [])
+        }
+        return ([], nil, WithheldLists.connectionsMessage, [])
     }
 
     /// netstat's output, or nil if it couldn't run or exited with an error.
@@ -168,11 +187,29 @@ final class ConnectionTableModel: ObservableObject {
     /// is found by checking every process. Sockets of processes run by
     /// another user can't be read; those keep netstat's text, marked cut.
     static func fillInIPv6(_ rows: [Connection]) -> [Connection] {
+        fillInIPv6Tracked(rows).rows
+    }
+
+    /// Identifies a cut-short row across refreshes
+    static func unresolvedKey(_ c: Connection) -> String {
+        "\(c.proto) \(c.localAddr) \(c.localPort) \(c.remoteAddr) \(c.remotePort) \(c.pid)"
+    }
+
+    /// `fillInIPv6`, plus the keys of rows left cut short. When every row
+    /// that would need a read of every process is in `skipFullScan` (it
+    /// wasn't found that way last time), that read is skipped. A new
+    /// cut-short row brings it back.
+    static func fillInIPv6Tracked(
+        _ rows: [Connection],
+        skipFullScan: Set<String> = [],
+        named readNamed: (Set<Int32>) -> [SocketTable.Socket] = { SocketTable.tcp6(pids: $0) },
+        everyone readEveryone: () -> [SocketTable.Socket] = { SocketTable.tcp6(pids: SocketTable.allPIDs()) }
+    ) -> (rows: [Connection], unresolved: Set<String>) {
         let mayBeCut = { (c: Connection, addr: String) in
             c.proto.hasSuffix("6") && addr.count >= netstatIPv6Width
         }
         let needs = rows.filter { mayBeCut($0, $0.localAddr) || mayBeCut($0, $0.remoteAddr) }
-        guard !needs.isEmpty else { return rows }
+        guard !needs.isEmpty else { return (rows, []) }
 
         func match(_ c: Connection, in sockets: [SocketTable.Socket]) -> SocketTable.Socket? {
             guard let lp = UInt16(c.localPort), let rp = UInt16(c.remotePort) else { return nil }
@@ -187,26 +224,28 @@ final class ConnectionTableModel: ObservableObject {
             return candidates.first { String($0.pid) == c.pid } ?? candidates.first
         }
 
-        let named = SocketTable.tcp6(pids: Set(needs.compactMap { Int32($0.pid) }))
-        var everyone: [SocketTable.Socket]?   // read only if some row needs it
-        return rows.map { c in
+        let named = readNamed(Set(needs.compactMap { Int32($0.pid) }))
+        let missing = needs.filter { match($0, in: named) == nil }
+        // Read every process only if some missing row wasn't already
+        // missing after that read last time
+        let everyone = missing.contains { !skipFullScan.contains(unresolvedKey($0)) }
+            ? readEveryone() : []
+        var unresolved = Set<String>()
+        let out = rows.map { c in
             var c = c
             let local = mayBeCut(c, c.localAddr), remote = mayBeCut(c, c.remoteAddr)
             guard local || remote else { return c }
-            var found = match(c, in: named)
-            if found == nil {
-                if everyone == nil { everyone = SocketTable.tcp6(pids: SocketTable.allPIDs()) }
-                found = match(c, in: everyone ?? [])
-            }
-            if let found {
+            if let found = match(c, in: named) ?? match(c, in: everyone) {
                 if local { c.localAddr = found.local }
                 if remote { c.remoteAddr = found.remote }
             } else {
+                unresolved.insert(unresolvedKey(c))
                 c.localCut = local
                 c.remoteCut = remote
             }
             return c
         }
+        return (out, unresolved)
     }
 
     func startAutoRefresh() {
@@ -344,8 +383,8 @@ struct ConnectionTableView: View {
     @ViewBuilder
     private var refreshControls: some View {
         ToolActionBar("Connections",
-                      text: { "proto\tlocal\tremote\tstate\tpid\tprocess\n" + model.filtered.map { "\($0.proto)\t\($0.localAddr):\($0.localPort)\t\($0.remoteAddr):\($0.remotePort)\t\($0.state)\t\($0.pid)\t\($0.process)" }.joined(separator: "\n") },
-                      csv: { "proto,local_addr,local_port,remote_addr,remote_port,state,pid,process\n" + model.filtered.map { "\($0.proto),\($0.localAddr),\($0.localPort),\($0.remoteAddr),\($0.remotePort),\($0.state),\($0.pid),\(csvEscape($0.process))" }.joined(separator: "\n") })
+                      text: { "proto\tlocal\tremote\tstate\tpid\tprocess\n" + model.filtered.map { "\($0.proto)\t\($0.localShown):\($0.localPort)\t\($0.remoteShown):\($0.remotePort)\t\($0.state)\t\($0.pid)\t\($0.process)" }.joined(separator: "\n") },
+                      csv: { "proto,local_addr,local_port,remote_addr,remote_port,state,pid,process\n" + model.filtered.map { "\($0.proto),\($0.localShown),\($0.localPort),\($0.remoteShown),\($0.remotePort),\($0.state),\($0.pid),\(csvEscape($0.process))" }.joined(separator: "\n") })
             .opacity(model.filtered.isEmpty ? 0 : 1)
             .disabled(model.filtered.isEmpty)
             .accessibilityHidden(model.filtered.isEmpty)

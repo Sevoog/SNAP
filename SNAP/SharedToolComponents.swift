@@ -45,8 +45,6 @@ struct ExportButton: View {
     let getCSV:   (() -> String)?
     let getJSON:  (() -> String)?
 
-    @State private var showMenu = false
-
     init(toolName: String,
          getText: @escaping () -> String,
          getCSV:  (() -> String)? = nil,
@@ -87,7 +85,27 @@ struct ExportButton: View {
         panel.nameFieldStringValue = "SNAP_\(toolName.replacingOccurrences(of: " ", with: "_"))_\(stamp).\(ext)"
         panel.begin { resp in
             guard resp == .OK, let url = panel.url else { return }
-            try? content.write(to: url, atomically: true, encoding: .utf8)
+            // A failed write (disk full, no permission) used to be ignored,
+            // so the panel closed as if the file had been saved
+            if let problem = Self.write(content, to: url) {
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "The export couldn't be saved."
+                alert.informativeText = problem
+                alert.addButton(withTitle: "OK")
+                alert.runModal()
+            }
+        }
+    }
+
+    /// Writes `content` to `url`. Returns a message for the user when the
+    /// write fails, or nil when the file was saved.
+    static func write(_ content: String, to url: URL) -> String? {
+        do {
+            try content.write(to: url, atomically: true, encoding: .utf8)
+            return nil
+        } catch {
+            return "SNAP couldn't write \"\(url.lastPathComponent)\". \(error.localizedDescription) Try saving it to another folder."
         }
     }
 }
@@ -123,6 +141,25 @@ struct ToolActionBar: View {
             CopyButton(getText: getText)
             ExportButton(toolName: toolName, getText: getText, getCSV: getCSV, getJSON: getJSON)
         }
+    }
+}
+
+// MARK: - Error banner
+
+/// A one-line problem shown under a tool's controls bar (Ping, Traceroute, Visual Trace).
+struct ToolErrorBanner: View {
+    let message: String
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle").foregroundStyle(NS.red)
+            Text(message).font(.callout).foregroundStyle(NS.text1)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer()
+        }
+        .padding(.horizontal, 16).padding(.vertical, 8)
+        .background(NS.red.opacity(0.08))
     }
 }
 

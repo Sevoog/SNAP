@@ -106,6 +106,12 @@ enum SyslogFacility: Int {
         case .other:    return "—"
         }
     }
+
+    /// The facility filter's choices, in code order
+    static let filterChoices: [SyslogFacility] = [
+        .kern, .user, .mail, .daemon, .auth, .syslog, .lpr, .news, .uucp, .cron, .authpriv, .ftp,
+        .local0, .local1, .local2, .local3, .local4, .local5, .local6, .local7,
+    ]
 }
 
 // MARK: - Receiver
@@ -121,7 +127,12 @@ final class SyslogReceiverModel: ObservableObject {
     @Published private(set) var isStarting = false
     /// Starting or listening: Start is hidden and the port is locked
     var isActive: Bool { isListening || isStarting }
-    @Published var isPaused = false
+    /// While paused, new messages wait in `held` and join the list on Resume
+    @Published var isPaused = false {
+        didSet { if oldValue && !isPaused { releaseHeld() } }
+    }
+    /// Messages that arrived while paused, newest last (same cap as the list)
+    @Published private(set) var held: [SyslogEntry] = []
     @Published var errorMessage: String?
     @Published var receivedCount: Int = 0
     @Published var minSeverity: SyslogSeverity = .debug
@@ -134,6 +145,14 @@ final class SyslogReceiverModel: ObservableObject {
 
     private var listener: NWListener?
     private var connections: [NWConnection] = []
+    /// When each connection last delivered a message. UDP has no close, so
+    /// a sender that uses a new source port per message would otherwise
+    /// leave one connection behind per message until Stop.
+    private var lastActivity: [ObjectIdentifier: Date] = [:]
+    /// A sender quiet this long is let go; its next message opens a new one.
+    static let idleLimit: TimeInterval = 120
+    /// Most senders kept at once; the quietest go first.
+    static let maxConnections = 256
 
     deinit {
         // Backstop if the model deallocates while listening — cancel() is
@@ -168,8 +187,13 @@ final class SyslogReceiverModel: ObservableObject {
                     guard let self, let l, self.listener === l else { return }
                     switch state {
                     case .ready:
+                        self.errorMessage = nil   // clears a "waiting" note
                         self.isStarting = false
                         self.isListening = true
+                    case .waiting(let e):
+                        // No usable network yet: say so instead of sitting on
+                        // "starting…". It goes to ready by itself when it can.
+                        self.errorMessage = "Waiting for the network (\(e.localizedDescription)). SNAP starts listening when it's available."
                     case .failed(let e):
                         self.errorMessage = "Listener failed: \(e.localizedDescription)"
                         l.cancel()
@@ -199,23 +223,56 @@ final class SyslogReceiverModel: ObservableObject {
         listener = nil
         for c in connections { c.cancel() }
         connections.removeAll()
+        lastActivity.removeAll()
         isStarting = false
         isListening = false
+        // The Resume button goes away with the listener, so show what was held
+        isPaused = false
     }
 
     func clear() {
         entries.removeAll()
+        held.removeAll()
         receivedCount = 0
     }
 
+    /// Adds one received message: to the list, or to `held` while paused.
+    /// Both keep at most the newest 5,000.
+    func receive(_ entry: SyslogEntry) {
+        receivedCount += 1
+        if isPaused {
+            held.append(entry)
+            if held.count > maxRetained { held.removeFirst(held.count - maxRetained) }
+        } else {
+            entries.append(entry)
+            trimEntries()
+        }
+    }
+
+    private func releaseHeld() {
+        guard !held.isEmpty else { return }
+        entries.append(contentsOf: held)
+        held.removeAll()
+        trimEntries()
+    }
+
+    private func trimEntries() {
+        if entries.count > maxRetained {
+            entries.removeFirst(entries.count - maxRetained)
+        }
+    }
+
     private func attach(_ conn: NWConnection) {
+        let now = Date()
         connections.append(conn)
+        lastActivity[ObjectIdentifier(conn)] = now
+        pruneConnections(now: now)
         conn.stateUpdateHandler = { [weak self, weak conn] state in
             switch state {
             case .failed, .cancelled:
                 if let c = conn {
                     Task { @MainActor in
-                        self?.connections.removeAll { $0 === c }
+                        self?.forget(c)
                     }
                 }
             default: break
@@ -223,6 +280,36 @@ final class SyslogReceiverModel: ObservableObject {
         }
         conn.start(queue: DispatchQueue.global(qos: .utility))
         receiveLoop(conn)
+    }
+
+    private func forget(_ conn: NWConnection) {
+        connections.removeAll { $0 === conn }
+        lastActivity[ObjectIdentifier(conn)] = nil
+    }
+
+    /// Lets go of quiet senders. Runs whenever a new sender appears, which
+    /// is the only time the list grows.
+    private func pruneConnections(now: Date) {
+        let seen = connections.map { (id: ObjectIdentifier($0), at: lastActivity[ObjectIdentifier($0)] ?? .distantPast) }
+        let close = Self.connectionsToClose(seen, now: now, idleLimit: Self.idleLimit, cap: Self.maxConnections)
+        guard !close.isEmpty else { return }
+        for c in connections where close.contains(ObjectIdentifier(c)) {
+            c.cancel()
+            lastActivity[ObjectIdentifier(c)] = nil
+        }
+        connections.removeAll { close.contains(ObjectIdentifier($0)) }
+    }
+
+    /// Which connections to close: every one idle longer than `idleLimit`,
+    /// then the least recently active until at most `cap` remain.
+    nonisolated static func connectionsToClose<ID: Hashable>(_ seen: [(id: ID, at: Date)], now: Date,
+                                                             idleLimit: TimeInterval, cap: Int) -> Set<ID> {
+        var close = Set(seen.filter { now.timeIntervalSince($0.at) > idleLimit }.map(\.id))
+        let kept = seen.filter { !close.contains($0.id) }.sorted { $0.at < $1.at }
+        if kept.count > cap {
+            close.formUnion(kept.prefix(kept.count - cap).map(\.id))
+        }
+        return close
     }
 
     nonisolated private func receiveLoop(_ conn: NWConnection) {
@@ -238,13 +325,10 @@ final class SyslogReceiverModel: ObservableObject {
                 let entry = parseSyslog(line, sourceIP: src)
                 Task { @MainActor in
                     guard let self = self else { return }
-                    self.receivedCount += 1
-                    if !self.isPaused {
-                        self.entries.append(entry)
-                        if self.entries.count > self.maxRetained {
-                            self.entries.removeFirst(self.entries.count - self.maxRetained)
-                        }
+                    if let c = conn, self.connections.contains(where: { $0 === c }) {
+                        self.lastActivity[ObjectIdentifier(c)] = Date()
                     }
+                    self.receive(entry)
                 }
             }
             // Only re-arm a healthy connection — a failed/cancelled one
@@ -260,9 +344,14 @@ final class SyslogReceiverModel: ObservableObject {
 
     // MARK: Export
 
+    /// The messages the filters show, not every kept one
     func exportText() -> String {
-        var s = "Syslog receiver — port \(port), \(receivedCount) messages received\n\n"
-        for e in entries {
+        let shown = filtered
+        var s = "Syslog receiver, port \(port), \(receivedCount) messages received\n"
+        s += shown.count == entries.count
+            ? "\(shown.count) messages shown\n\n"
+            : "\(shown.count) of \(entries.count) messages shown (filtered)\n\n"
+        for e in shown {
             s += "[\(e.receivedAt.formatted(date: .omitted, time: .standard))] "
             s += "\(e.sourceIP) \(e.facility.label).\(e.severity.label) "
             if !e.host.isEmpty { s += "\(e.host) " }
@@ -306,15 +395,11 @@ func parseSyslog(_ raw: String, sourceIP: String) -> SyslogEntry {
 
     if let first = tokens.first, let _ = Int(first), tokens.count >= 4 {
         // RFC 5424 form: VERSION TIMESTAMP HOSTNAME APP-NAME PROCID MSGID SD MSG
-        timestamp = tokens.count > 1 ? tokens[1] : ""
-        host = tokens.count > 2 ? tokens[2] : ""
-        tag = tokens.count > 3 ? tokens[3] : ""
-        // Tail is the freeform message.
-        if tokens.count >= 7 {
-            message = tokens[6]
-        } else if tokens.count >= 5 {
-            message = tokens[tokens.count - 1]
-        }
+        let f = parseSyslog5424(s)
+        timestamp = f.timestamp
+        host = f.host
+        tag = f.tag
+        message = f.message
     } else if tokens.count >= 4, months.contains(tokens[0]) {
         // RFC 3164: "Mmm dd HH:MM:SS host tag: message"
         timestamp = "\(tokens[0]) \(tokens[1]) \(tokens[2])"
@@ -345,6 +430,63 @@ func parseSyslog(_ raw: String, sourceIP: String) -> SyslogEntry {
         message: message,
         rawLine: raw
     )
+}
+
+/// Splits an RFC 5424 line (after the PRI) into its fields. The
+/// structured data ("-" or one or more "[id key="value" ...]" elements,
+/// which can hold spaces) is skipped, and "-" (no value) becomes "". A line
+/// that ends before the message has an empty message.
+func parseSyslog5424(_ s: String) -> (timestamp: String, host: String, tag: String, message: String) {
+    var rest = Substring(s)
+    func field() -> String {
+        rest = rest.drop(while: { $0 == " " })
+        let end = rest.firstIndex(of: " ") ?? rest.endIndex
+        let f = String(rest[..<end])
+        rest = rest[end...]
+        return f == "-" ? "" : f
+    }
+    _ = field()                // VERSION
+    let timestamp = field()
+    let host = field()
+    let tag = field()          // APP-NAME
+    _ = field()                // PROCID
+    _ = field()                // MSGID
+    rest = rest.drop(while: { $0 == " " })
+
+    // STRUCTURED-DATA
+    if rest == "-" || rest.hasPrefix("- ") {
+        rest = rest.dropFirst()
+    } else if rest.hasPrefix("[") {
+        var inQuotes = false
+        var escaped = false
+        var i = rest.startIndex
+        while i < rest.endIndex {
+            let c = rest[i]
+            if escaped {
+                escaped = false
+            } else if c == "\\" {
+                escaped = true
+            } else if inQuotes {
+                if c == "\"" { inQuotes = false }
+            } else if c == "\"" {
+                inQuotes = true
+            } else if c == "]" {
+                // Another element may follow right away
+                let next = rest.index(after: i)
+                if next == rest.endIndex || rest[next] != "[" {
+                    i = next
+                    break
+                }
+            }
+            i = rest.index(after: i)
+        }
+        rest = rest[i...]
+    }
+
+    // One space separates SD and MSG; a UTF-8 BOM may start the message
+    if rest.hasPrefix(" ") { rest = rest.dropFirst() }
+    if rest.hasPrefix("\u{FEFF}") { rest = rest.dropFirst() }
+    return (timestamp, host, tag, String(rest))
 }
 
 // MARK: - View
@@ -383,7 +525,11 @@ struct SyslogReceiverView: View {
                 .frame(width: 60)
                 .disabled(model.isActive)
                 .onSubmit { if !model.isActive { model.start() } }  // same condition that shows Start
-            if model.isListening {
+            if model.isListening && model.isPaused {
+                Text("paused · \(model.held.count) held")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(NS.text3)
+            } else if model.isListening {
                 Text("listening · \(model.receivedCount) msg")
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(NS.text3)
@@ -439,9 +585,7 @@ struct SyslogReceiverView: View {
                 .font(.system(size: 11)).foregroundStyle(NS.text3)
             Picker("", selection: $model.facilityFilter) {
                 Text("all").tag(SyslogFacility?.none)
-                ForEach([SyslogFacility.kern, .auth, .authpriv, .daemon, .syslog, .user,
-                         .local0, .local1, .local2, .local3, .local4, .local5, .local6, .local7],
-                        id: \.rawValue) { f in
+                ForEach(SyslogFacility.filterChoices, id: \.rawValue) { f in
                     Text(f.label).tag(SyslogFacility?.some(f))
                 }
             }
@@ -500,7 +644,9 @@ struct SyslogReceiverView: View {
                             }
                         }
                     }
-                    .onChange(of: model.filtered.count) {
+                    // The newest row, not the row count: the count stops
+                    // changing once the 5,000-row cap is reached
+                    .onChange(of: model.filtered.last?.id) {
                         guard model.autoScroll, let last = model.filtered.last else { return }
                         withAnimation(.linear(duration: 0.05)) {
                             proxy.scrollTo(last.id, anchor: .bottom)

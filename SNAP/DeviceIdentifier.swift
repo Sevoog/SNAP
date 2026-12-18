@@ -80,9 +80,20 @@ enum DeviceIdentifier {
         RouteInfo.defaultGateway()
     }
 
+    /// This Mac's IPv4 address on the interface carrying the default route
+    /// (the network the scan covers), or the first en* address without one.
     static func primaryIPv4() async -> String? {
+        pickPrimary(enIPv4Addresses(), defaultInterface: RouteInfo.defaultInterface())
+    }
+
+    static func pickPrimary(_ candidates: [(name: String, ip: String)], defaultInterface: String?) -> String? {
+        (candidates.first { $0.name == defaultInterface } ?? candidates.first)?.ip
+    }
+
+    private static func enIPv4Addresses() -> [(name: String, ip: String)] {
+        var out: [(name: String, ip: String)] = []
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifaddr) == 0 else { return nil }
+        guard getifaddrs(&ifaddr) == 0 else { return out }
         defer { freeifaddrs(ifaddr) }
         var cur = ifaddr
         while let c = cur {
@@ -97,9 +108,9 @@ enum DeviceIdentifier {
             inet_ntop(AF_INET, &sin.sin_addr, &buf, socklen_t(INET_ADDRSTRLEN))
             let ip = String(cString: buf)
             if ip == "127.0.0.1" || ip == "0.0.0.0" { continue }
-            return ip
+            out.append((name, ip))
         }
-        return nil
+        return out
     }
 }
 
@@ -152,6 +163,9 @@ enum HTTPBannerProbe {
         let session = URLSession(configuration: cfg,
                                  delegate: PermissiveTLS.shared,
                                  delegateQueue: nil)
+        // A session with a delegate lives (with its connections) until it's
+        // invalidated, so each banner grab would otherwise leave one behind.
+        defer { session.finishTasksAndInvalidate() }
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.setValue("SNAP/1.2 LAN-scan", forHTTPHeaderField: "User-Agent")
@@ -181,7 +195,12 @@ enum HTTPBannerProbe {
     }
 }
 
-final class PermissiveTLS: NSObject, URLSessionDelegate {
+/// The banner grab's session delegate. It accepts any certificate, since
+/// most LAN devices use self-signed ones and nothing secret is sent. It
+/// follows a redirect only on the same device, so a device that redirects
+/// to a website (a router's login portal, an ISP page) doesn't make SNAP
+/// fetch that site; the redirect reply itself still gives the banner.
+final class PermissiveTLS: NSObject, URLSessionTaskDelegate {
     static let shared = PermissiveTLS()
     func urlSession(_ session: URLSession,
                     didReceive challenge: URLAuthenticationChallenge,
@@ -191,5 +210,20 @@ final class PermissiveTLS: NSObject, URLSessionDelegate {
         } else {
             completionHandler(.performDefaultHandling, nil)
         }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        let from = task.originalRequest?.url ?? task.currentRequest?.url
+        completionHandler(Self.allowsRedirect(from: from, to: request.url) ? request : nil)
+    }
+
+    /// True when the redirect stays on the device that was asked.
+    static func allowsRedirect(from: URL?, to: URL?) -> Bool {
+        guard let a = from?.host?.lowercased(), let b = to?.host?.lowercased(),
+              !a.isEmpty else { return false }
+        return a == b
     }
 }

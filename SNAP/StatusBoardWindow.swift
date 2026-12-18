@@ -33,7 +33,9 @@ final class StatusBoardWindowController: NSObject, NSWindowDelegate {
         bw.start()
         monitor = bw
 
-        let view = StatusBoardView(bwMonitor: bw)
+        // The detached window remembers its own board, apart from the main
+        // window's.
+        let view = StatusBoardView(bwMonitor: bw, context: .detached)
         let host = NSHostingView(rootView: view)
 
         // Target rect: secondary screen if connected, else centered on main.
@@ -59,11 +61,16 @@ final class StatusBoardWindowController: NSObject, NSWindowDelegate {
         win.contentView = host
         win.isReleasedWhenClosed = false
         win.delegate = self
-        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenPrimary]
+        // A window on every Space may be refused full screen, so the board
+        // joins all Spaces only when it stays a normal window.
+        let goesFullScreen = NSScreen.screens.count > 1
+        win.collectionBehavior = goesFullScreen
+            ? [.fullScreenPrimary]
+            : [.canJoinAllSpaces, .fullScreenPrimary]
         win.makeKeyAndOrderFront(nil)
 
         // If a secondary screen exists, jump to fullscreen on it.
-        if NSScreen.screens.count > 1 {
+        if goesFullScreen {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
                 win.toggleFullScreen(nil)
             }
@@ -85,6 +92,9 @@ final class StatusBoardWindowController: NSObject, NSWindowDelegate {
         Task { @MainActor in
             self.monitor?.stop()
             self.monitor = nil
+            // Take the board out of the window so its tiles get onDisappear
+            // and their monitors stop.
+            self.window?.contentView = nil
             self.window = nil
             StatusBoardManager.shared.detachedWindowDidClose()
         }
